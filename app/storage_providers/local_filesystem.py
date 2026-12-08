@@ -10,7 +10,6 @@ import cv2
 from app.file_operations import is_file_shortcut, is_file_hidden, is_file_for_system
 from app.utils import get_file_info
 from app.preview import preview_file_inline
-from app.similarity import SimilarityDetector, SimilarityConfig, SimilarityMethod
 from .base import BaseStorageProvider, ScanFilterOptions, BaseFile
 from .exceptions import NoDuplicateException, NoFileFoundException
 
@@ -326,18 +325,3 @@ class LocalFileSystemProvider(BaseStorageProvider):
     def get_scan_success_msg(self, duplicate_groups: int, duplicate_files: int) -> str:
         """Returns custom success message after scan completion"""
         return f"Found {duplicate_groups} groups of similar/duplicate files containing {duplicate_files} total files."
-
-    def get_similarity_explanation(self, file1: dict, file2: dict, filters: ScanFilterOptions) -> str:
-        """Get explanation of why two files are considered similar."""
-        if not filters.enable_similarity_detection or filters.similarity_threshold >= 1.0:
-            return "Identical files (same hash)"
-
-        similarity_config = SimilarityConfig(
-            threshold=filters.similarity_threshold,
-            enable_perceptual_hash=filters.enable_perceptual_hash,
-            enable_content_similarity=filters.enable_content_similarity,
-            enable_image_similarity=filters.enable_image_similarity,
-            enable_filename_similarity=filters.enable_filename_similarity
-        )
-        detector = SimilarityDetector(similarity_config)
-        return detector.get_similarity_explanation(file1, file2)

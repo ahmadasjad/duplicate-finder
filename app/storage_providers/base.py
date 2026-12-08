@@ -125,6 +125,25 @@ class BaseStorageProvider(ABC):
         """
         pass
 
+    def _build_similarity_detector(self, filters: ScanFilterOptions) -> SimilarityDetector:
+        """Create a SimilarityDetector configured from scan filter options."""
+        similarity_config = SimilarityConfig(
+            threshold=filters.similarity_threshold,
+            enable_perceptual_hash=filters.enable_perceptual_hash,
+            enable_content_similarity=filters.enable_content_similarity,
+            enable_image_similarity=filters.enable_image_similarity,
+            enable_filename_similarity=filters.enable_filename_similarity,
+        )
+        return SimilarityDetector(similarity_config)
+
+    def get_similarity_explanation(self, file1: dict, file2: dict, filters: ScanFilterOptions) -> str:
+        """Get explanation of why two files are considered similar."""
+        if not filters.enable_similarity_detection or filters.similarity_threshold >= 1.0:
+            return "Identical files (same hash)"
+
+        detector = self._build_similarity_detector(filters)
+        return detector.get_similarity_explanation(file1, file2)
+
     def find_duplicates_similar(self, all_files: List[dict], filters: ScanFilterOptions, exact_groups, update_progress=None) -> dict:
         """Run SimilarityDetector on provided file entries and return similar groups."""
         logger.info("Using similarity detection with threshold: %s", filters.similarity_threshold)
@@ -137,14 +156,7 @@ class BaseStorageProvider(ABC):
                 exact_file_paths.add(file.get_id())
         filtered_files = [f for f in all_files if f.get_id() not in exact_file_paths]
 
-        similarity_config = SimilarityConfig(
-            threshold=filters.similarity_threshold,
-            enable_perceptual_hash=filters.enable_perceptual_hash,
-            enable_content_similarity=filters.enable_content_similarity,
-            enable_image_similarity=filters.enable_image_similarity,
-            enable_filename_similarity=filters.enable_filename_similarity
-        )
-        detector = SimilarityDetector(similarity_config)
+        detector = self._build_similarity_detector(filters)
         # SimilarityDetector expects entries with 'path' key
         return detector.find_similar_files(filtered_files, update_progress=update_progress)
 
