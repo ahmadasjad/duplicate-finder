@@ -201,15 +201,31 @@ class DuplicateFinderUI:
                 savings_percentage = (duplicate_files / total_files) * 100
                 st.metric("Potential Savings", f"{savings_percentage:.1f}%")
 
+    @staticmethod
+    def _format_group_size_summary(file_sizes):
+        """Format size summary and savings text for a duplicate or similar group."""
+        if not file_sizes:
+            return "0.00 B each", "Total wasted space: 0.00 B"
+
+        if len(set(file_sizes)) <= 1:
+            unit_size = human_readable_size(file_sizes[0])
+            wasted_space = human_readable_size(file_sizes[0] * max(len(file_sizes) - 1, 0))
+            return f"{unit_size} each", f"Total wasted space: {wasted_space}"
+
+        min_size = human_readable_size(min(file_sizes))
+        max_size = human_readable_size(max(file_sizes))
+        total_size = human_readable_size(sum(file_sizes))
+        potential_savings = human_readable_size(sum(file_sizes) - max(file_sizes))
+        return f"{min_size}–{max_size}, total {total_size}", f"Potential savings: {potential_savings}"
+
     def render_file_group(self, group_idx, files, storage_provider):
         """Render a single group of duplicate files using a DataFrame with custom row rendering."""
         selected_files = []
 
         # Calculate group statistics
         total_files_in_group = len(files)
-        group_file_info = storage_provider.get_file_info(files[0])
-        group_size = human_readable_size(group_file_info["size"])
-        wasted_space = human_readable_size(group_file_info['size'] * (total_files_in_group - 1))
+        file_sizes = [int(storage_provider.get_file_info(f).get("size") or 0) for f in files]
+        size_summary, savings_summary = self._format_group_size_summary(file_sizes)
 
         # Check if similarity detection was used
         scan_options = getattr(st.session_state, 'scan_options', None)
@@ -217,8 +233,7 @@ class DuplicateFinderUI:
         if scan_options and scan_options.enable_similarity_detection and scan_options.similarity_threshold < 1.0:
             similarity_info = f" | 🔍 {scan_options.similarity_threshold:.0%} similarity"
 
-        # expander_header = f"🗂️ {'Similar' if similarity_info else 'Duplicate'} Group {group_idx + 1} - {total_files_in_group} files ({group_size} each) | 💾 Total wasted space: {wasted_space}{similarity_info}"
-        expander_header = f"🗂️ {'Similar' if similarity_info else 'Duplicate'} Group {group_idx + 1} - {total_files_in_group} files ({group_size} each) | 💾 Total wasted space: {wasted_space}"
+        expander_header = f"🗂️ {'Similar' if similarity_info else 'Duplicate'} Group {group_idx + 1} - {total_files_in_group} files ({size_summary}) | 💾 {savings_summary}"
 
         with st.expander(expander_header, expanded=True):
             # Show similarity explanation for the first pair if using similarity detection
