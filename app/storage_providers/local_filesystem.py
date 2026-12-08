@@ -252,7 +252,8 @@ class LocalFileSystemProvider(BaseStorageProvider):
             if update_progress:
                 update_progress(0.1, f"Found {len(all_files)} files. Analyzing for duplicates...")
 
-            return self.find_duplicates(all_files, filters, update_progress=update_progress)
+            analysis_progress = self._make_progress_range(update_progress, 0.1, 1.0)
+            return self.find_duplicates(all_files, filters, update_progress=analysis_progress)
 
         except (NoFileFoundException, NoDuplicateException) as e:
             raise e  # Forward the exception

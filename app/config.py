@@ -2,7 +2,9 @@
 Configuration settings for different storage providers
 """
 import os
+import math
 import logging
+from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
@@ -65,9 +67,21 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO") # INFO, DEBUG, WARNING, ERROR, CRITIC
 # - GDRIVE_SCAN_MEDIA_PREFETCH_PROGRESS_PORTION: fraction of overall progress bar
 #   allocated to media prefetch stage during a scan (float between 0.0 and 1.0)
 # - GDRIVE_DEFAULT_MEDIA_CONCURRENCY: default concurrency for media downloads
-def _get_float_env(name: str, default: float) -> float:
+def _get_float_env(
+    name: str,
+    default: float,
+    min_value: Optional[float] = None,
+    max_value: Optional[float] = None,
+) -> float:
     try:
-        return float(os.getenv(name, str(default)))
+        val = float(os.getenv(name, str(default)))
+        if not math.isfinite(val):
+            return default
+        if min_value is not None:
+            val = max(min_value, val)
+        if max_value is not None:
+            val = min(max_value, val)
+        return val
     except Exception:
         return default
 
@@ -82,6 +96,8 @@ def _get_int_env(name: str, default: int) -> int:
 GDRIVE_SCAN_MEDIA_PREFETCH_PROGRESS_PORTION = _get_float_env(
     "GDRIVE_SCAN_MEDIA_PREFETCH_PROGRESS_PORTION",
     0.2,
+    min_value=0.0,
+    max_value=1.0,
 )
 
 # Default concurrency for media fetches (prefetch / thumbnail downloads) for Google Drive

@@ -1,6 +1,7 @@
 """UI components and logic."""
 
 import logging
+import math
 import time
 import pandas as pd
 
@@ -465,7 +466,14 @@ class DuplicateFinderUI:
                 status_text = st.empty()
 
                 def update_progress(progress, status=""):
-                    progress_bar.progress(progress)
+                    clamped = (
+                        float(progress)
+                        if isinstance(progress, (int, float))
+                        and not isinstance(progress, bool)
+                        and math.isfinite(progress)
+                        else 0.0
+                    )
+                    progress_bar.progress(max(0.0, min(1.0, clamped)))
                     if status:
                         status_text.text(status)
 

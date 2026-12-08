@@ -232,8 +232,11 @@ class GoogleDriveProvider(BaseStorageProvider):
         if not file_ids:
             return
 
-        progress_offset = 0.02
-        progress_span = self._SCAN_MEDIA_PREFETCH_PROGRESS_PORTION
+        progress_offset = 0.05
+        progress_span = min(
+            self._clamp_progress(self._SCAN_MEDIA_PREFETCH_PROGRESS_PORTION),
+            1.0 - progress_offset,
+        )
 
         if update_progress:
             update_progress(progress_offset, f"Prefetching media for {len(file_ids)} files...")
@@ -241,8 +244,11 @@ class GoogleDriveProvider(BaseStorageProvider):
         def progress_callback(progress: float, status: Optional[str]):
             if not update_progress:
                 return
-            scaled = progress_offset + progress_span * progress
-            update_progress(min(scaled, 0.95), status or "Downloading media from Google Drive")
+            scaled = progress_offset + progress_span * self._clamp_progress(progress)
+            update_progress(
+                self._clamp_progress(min(scaled, progress_offset + progress_span)),
+                status or "Downloading media from Google Drive",
+            )
 
         # Process files in batches
         for i in range(0, len(file_ids), BATCH_SIZE):
@@ -250,8 +256,10 @@ class GoogleDriveProvider(BaseStorageProvider):
             batch_progress = i / len(file_ids)
 
             if update_progress:
-                update_progress(progress_offset + progress_span * batch_progress,
-                              f"Downloading batch {i//BATCH_SIZE + 1}/{(len(file_ids) + BATCH_SIZE - 1)//BATCH_SIZE}...")
+                update_progress(
+                    self._clamp_progress(progress_offset + progress_span * batch_progress),
+                    f"Downloading batch {i//BATCH_SIZE + 1}/{(len(file_ids) + BATCH_SIZE - 1)//BATCH_SIZE}...",
+                )
 
             try:
                 # Check cache first for each file in batch
@@ -299,7 +307,7 @@ class GoogleDriveProvider(BaseStorageProvider):
                 continue
 
         if update_progress:
-            update_progress(progress_offset + progress_span, "Media download completed")
+            update_progress(self._clamp_progress(progress_offset + progress_span), "Media download completed")
 
     def _apply_file_filters(self, file_info, filters: ScanFilterOptions):
         """Apply filters to a file and return skip reason if any, else None"""
@@ -409,13 +417,19 @@ class GoogleDriveProvider(BaseStorageProvider):
             # Only prefetch media if similarity detection is enabled and threshold < 1
             if filters.enable_similarity_detection and filters.similarity_threshold < 1.0:
                 self._prefetch_media_for_scan(filtered_files, update_progress=update_progress)
+                prefetch_end = self._clamp_progress(
+                    0.05 + self._clamp_progress(self._SCAN_MEDIA_PREFETCH_PROGRESS_PORTION)
+                )
+                analysis_start = max(0.25, prefetch_end) if prefetch_end < 0.99 else prefetch_end
             else:
                 logger.debug("Skipping media prefetch - exact matching or similarity detection disabled")
+                analysis_start = 0.25
 
             if update_progress:
-                update_progress(0.25, f"Found {len(filtered_files)} files. Analyzing for duplicates...")
+                update_progress(analysis_start, f"Found {len(filtered_files)} files. Analyzing for duplicates...")
 
-            return self.find_duplicates(filtered_files, filters, update_progress=update_progress)
+            analysis_progress = self._make_progress_range(update_progress, analysis_start, 1.0)
+            return self.find_duplicates(filtered_files, filters, update_progress=analysis_progress)
         except (NoDuplicateException, NoFileFoundException) as e:
             raise e # forward the exception
         except Exception as e:

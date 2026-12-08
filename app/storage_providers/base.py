@@ -4,6 +4,7 @@ if TYPE_CHECKING:
 """Base class for storage providers."""
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List, Optional
@@ -180,19 +181,49 @@ class BaseStorageProvider(ABC):
 
         return merged
 
+    @staticmethod
+    def _clamp_progress(progress: float) -> float:
+        """Clamp a progress value to [0.0, 1.0], treating non-finite inputs as 0.0."""
+        if not isinstance(progress, (int, float)) or isinstance(progress, bool) or not math.isfinite(progress):
+            return 0.0
+        return max(0.0, min(1.0, float(progress)))
+
+    @classmethod
+    def _make_progress_range(cls, update_progress, start: float, end: float):
+        """Wrap update_progress to map [0.0, 1.0] into clamped [start, end]."""
+        if not update_progress:
+            return None
+
+        clamped_start = cls._clamp_progress(start)
+        clamped_end = max(clamped_start, cls._clamp_progress(end))
+        span = clamped_end - clamped_start
+
+        def _scoped_progress(progress: float, status: str = "") -> None:
+            normalized = cls._clamp_progress(progress)
+            mapped = cls._clamp_progress(clamped_start + span * normalized)
+            update_progress(mapped, status)
+
+        return _scoped_progress
+
     def find_duplicates(self, all_files: List[dict], filters: ScanFilterOptions, update_progress = None) -> Dict:
         """Find duplicate files in the storage provider."""
-
-        exact_groups = self.find_duplicates_exact(all_files, filters, update_progress=update_progress)
+        use_similarity = filters.enable_similarity_detection and filters.similarity_threshold < 1.0
+        exact_progress = self._make_progress_range(
+            update_progress,
+            0.0,
+            0.4 if use_similarity else 1.0,
+        )
+        exact_groups = self.find_duplicates_exact(all_files, filters, update_progress=exact_progress)
 
         # If similarity is not enabled or threshold is exact, return exact groups
-        if not (filters.enable_similarity_detection and filters.similarity_threshold < 1.0):
+        if not use_similarity:
             if not exact_groups:
                 raise NoDuplicateException("No duplicate files found in the selected folder.")
             return exact_groups
 
         # Run similarity across remaining files
-        similar_groups = self.find_duplicates_similar(all_files, filters, exact_groups, update_progress=update_progress)
+        similar_progress = self._make_progress_range(update_progress, 0.4, 1.0)
+        similar_groups = self.find_duplicates_similar(all_files, filters, exact_groups, update_progress=similar_progress)
         logger.info("Found %d similar groups", len(similar_groups))
 
         return self._merge_exact_and_similar(exact_groups, similar_groups)
