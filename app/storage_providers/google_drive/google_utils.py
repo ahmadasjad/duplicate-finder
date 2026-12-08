@@ -218,41 +218,49 @@ The authorization code format is incorrect.
             return None
 
         MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB limit
-        session = None
 
         try:
-            # Create a new session for each download to prevent SSL context reuse
-            session = requests.Session()
-
             # Try thumbnail URL first for thumbnails
             if is_thumbnail:
                 try:
                     thumbnail_url = f"https://drive.google.com/thumbnail?id={file_id}&sz=w250"
-                    response = session.get(thumbnail_url, timeout=15, stream=True)
-                    if response.status_code == 200:
-                        # Check content length if available
-                        content_length = response.headers.get('content-length')
-                        if content_length and int(content_length) > MAX_FILE_SIZE:
-                            logger.warning(f"File {file_id} too large: {content_length} bytes")
-                            return None
+                    # Create a dedicated session per thumbnail attempt to avoid SSL context reuse
+                    with requests.Session() as session:
+                        with session.get(thumbnail_url, timeout=15, stream=True) as response:
+                            if response.status_code == 200:
+                                content_type = (
+                                    (response.headers.get('content-type') or '')
+                                    .split(';', 1)[0]
+                                    .strip()
+                                    .lower()
+                                )
+                                if not content_type.startswith('image/'):
+                                    logger.debug(
+                                        "Ignoring non-image thumbnail response (%s) for %s; falling back to service",
+                                        content_type or "unknown",
+                                        file_id,
+                                    )
+                                else:
+                                    # Check content length if available
+                                    content_length = response.headers.get('content-length')
+                                    if content_length and int(content_length) > MAX_FILE_SIZE:
+                                        logger.warning(f"File {file_id} too large: {content_length} bytes")
+                                        return None
 
-                        # Read in chunks to avoid memory issues
-                        chunks = []
-                        total_size = 0
-                        for chunk in response.iter_content(chunk_size=8192):
-                            total_size += len(chunk)
-                            if total_size > MAX_FILE_SIZE:
-                                logger.warning(f"File {file_id} exceeded size limit while streaming")
-                                return None
-                            chunks.append(chunk)
+                                    # Read in chunks to avoid memory issues
+                                    chunks = []
+                                    total_size = 0
+                                    for chunk in response.iter_content(chunk_size=8192):
+                                        total_size += len(chunk)
+                                        if total_size > MAX_FILE_SIZE:
+                                            logger.warning(f"File {file_id} exceeded size limit while streaming")
+                                            return None
+                                        chunks.append(chunk)
 
-                        if chunks:
-                            return b''.join(chunks)
+                                    if chunks:
+                                        return b''.join(chunks)
                 except (requests.Timeout, requests.RequestException) as e:
                     logger.debug("Failed to get thumbnail via URL, falling back to service: %s", e)
-                finally:
-                    if session:
-                        session.close()
 
             # Use service.files().get_media() for both full media and thumbnail fallback
             try:
@@ -298,10 +306,6 @@ The authorization code format is incorrect.
                 exc
             )
             return None
-        finally:
-            # Ensure session is closed
-            if session:
-                session.close()
 
     def _fetch_and_cache_media(self, file_id: str, is_thumbnail: bool) -> Optional[bytes]:
         cache_key = self._media_cache_key(file_id, is_thumbnail)
