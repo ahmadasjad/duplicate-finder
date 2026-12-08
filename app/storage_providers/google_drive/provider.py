@@ -325,13 +325,12 @@ class GoogleDriveProvider(BaseStorageProvider):
 
         if file_hash not in file_dict:
             file_dict[file_hash] = []
-        file_data ={
+        file_info.update({
             'url': file_info.get('webViewLink', ''),
             'has_md5': bool(file_info.get('md5Checksum')),
-            'md5_hash': file_info.get('md5Checksum', file_hash)
-        }
-        file_data.update(file_info)
-        file_dict[file_hash].append(file_data)
+            'md5_hash': file_info.get('md5Checksum', file_hash),
+        })
+        file_dict[file_hash].append(file_info)
 
         return skipped_no_hash
 

@@ -260,7 +260,8 @@ class DuplicateFinderUI:
 
             with col1:
                 st.badge(f"📄 File #{file_idx}")
-                selected = st.checkbox(f"Delete this file", key=f"delete-{file}")
+                group_id = file.get('group_id', '')
+                selected = st.checkbox("Delete this file", key=f"delete-{group_id}-{file.get_id()}")
 
             with col2:
                 storage_provider.preview_file(file)
