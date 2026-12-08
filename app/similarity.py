@@ -563,42 +563,45 @@ class SimilarityDetector:
             return 0.0
 
     def _image_structural_similarity(self, file1: dict, file2: dict) -> float:
-        """Calculate structural similarity for images using SSIM."""
+        """Calculate structural similarity for images using normalized cross-correlation."""
 
         if not file1.is_image_file() or not file2.is_image_file():
             return 0.0
 
+        max_dim = 512
         try:
             # Load images
             img1 = file1.get_image()
             img2 = file2.get_image()
 
-            if img1 is None or img2 is None:
+            if img1 is None or img2 is None or img1.ndim < 2 or img2.ndim < 2:
                 return 0.0
 
-            # Resize to same dimensions for comparison
-            height = min(img1.shape[0], img2.shape[0])
-            width = min(img1.shape[1], img2.shape[1])
+            # Resize to shared bounded dimensions to cap float64 memory and prevent cv2 errors
+            height = min(img1.shape[0], img2.shape[0], max_dim)
+            width = min(img1.shape[1], img2.shape[1], max_dim)
+            if height <= 0 or width <= 0:
+                return 0.0
 
-            img1 = cv2.resize(img1, (width, height))
-            img2 = cv2.resize(img2, (width, height))
+            if img1.shape[:2] != (height, width):
+                img1 = cv2.resize(img1, (width, height), interpolation=cv2.INTER_AREA)
+            if img2.shape[:2] != (height, width):
+                img2 = cv2.resize(img2, (width, height), interpolation=cv2.INTER_AREA)
 
-            # Calculate SSIM
-            # Simple SSIM implementation (for full SSIM, we'd need scikit-image)
-            # For now, use normalized cross-correlation as approximation
             img1_norm = img1.astype(np.float64) / 255.0
             img2_norm = img2.astype(np.float64) / 255.0
 
-            # Calculate normalized cross-correlation
-            correlation = np.corrcoef(img1_norm.flatten(), img2_norm.flatten())[0, 1]
+            flat1 = img1_norm.flatten()
+            flat2 = img2_norm.flatten()
+            if np.std(flat1) == 0.0 or np.std(flat2) == 0.0:
+                return 1.0 if np.array_equal(flat1, flat2) else 0.0
 
-            # Handle NaN values
+            # Normalized cross-correlation; negative or zero correlation means unrelated structure
+            correlation = np.corrcoef(flat1, flat2)[0, 1]
             if np.isnan(correlation):
-                correlation = 0.0
+                return 0.0
 
-            # Convert to 0-1 range (correlation can be negative)
-            similarity = (correlation + 1.0) / 2.0
-            return max(0.0, min(1.0, similarity))
+            return max(0.0, min(1.0, float(correlation)))
 
         except Exception as e:
             logger.debug(f"Error calculating image structural similarity: {e}")
