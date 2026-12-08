@@ -304,7 +304,7 @@ class GoogleDriveProvider(BaseStorageProvider):
     def _apply_file_filters(self, file_info, filters: ScanFilterOptions):
         """Apply filters to a file and return skip reason if any, else None"""
         file_name = file_info.get('name', '')
-        file_size_bytes = int(file_info.get('size', 0))
+        file_size_bytes = int(file_info.get('size') or 0)
         file_size_kb = file_size_bytes / 1024
         if filters.exclude_hidden and file_name.startswith('.'):
             return "hidden file"
@@ -317,7 +317,7 @@ class GoogleDriveProvider(BaseStorageProvider):
     def group_by_hash(self, file_info, file_dict, skipped_no_hash):
         """Process a single file: calculate hash, group, and update counters"""
         file_name = file_info.get('name', '')
-        file_size_bytes = int(file_info.get('size', 0))
+        file_size_bytes = int(file_info.get('size') or 0)
         file_hash = file_info.get('md5Checksum')
         if not file_hash:
             file_hash = f"fallback_{file_name}_{file_size_bytes}"
@@ -399,16 +399,23 @@ class GoogleDriveProvider(BaseStorageProvider):
             if total_files == 0:
                 raise NoFileFoundException("No files found in the selected folder")
 
+            filtered_files = [
+                file_info for file_info in all_files
+                if self._apply_file_filters(file_info, filters) is None
+            ]
+            if not filtered_files:
+                raise NoFileFoundException("No files matching the scan filters found in the selected folder")
+
             # Only prefetch media if similarity detection is enabled and threshold < 1
             if filters.enable_similarity_detection and filters.similarity_threshold < 1.0:
-                self._prefetch_media_for_scan(all_files, update_progress=update_progress)
+                self._prefetch_media_for_scan(filtered_files, update_progress=update_progress)
             else:
                 logger.debug("Skipping media prefetch - exact matching or similarity detection disabled")
 
             if update_progress:
-                update_progress(0.25, f"Found {total_files} files. Analyzing for duplicates...")
+                update_progress(0.25, f"Found {len(filtered_files)} files. Analyzing for duplicates...")
 
-            return self.find_duplicates(all_files, filters, update_progress=update_progress)
+            return self.find_duplicates(filtered_files, filters, update_progress=update_progress)
         except (NoDuplicateException, NoFileFoundException) as e:
             raise e # forward the exception
         except Exception as e:
