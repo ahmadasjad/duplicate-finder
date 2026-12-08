@@ -442,6 +442,8 @@ class DuplicateFinderUI:
         # scan_options is now a ScanFilterOptions object
         if st.button("Scan for Duplicates", type="primary"):
             st.divider()
+            progress_bar = None
+            status_text = None
             try:
                 # Create progress tracking
                 progress_bar = st.progress(0)
@@ -459,19 +461,12 @@ class DuplicateFinderUI:
                         update_progress=update_progress,
                     )
 
-                # Clear progress indicators
-                progress_bar.empty()
-                status_text.empty()
-
                 if st.session_state.duplicates:
                     total_duplicates = sum(len(group) for group in st.session_state.duplicates.values())
                     st.success(selected_provider.get_scan_success_msg(
                         len(st.session_state.duplicates),
                         total_duplicates
                     ))
-                # else:
-                #     st.info("No duplicates found in the selected directory.")
-                #     st.session_state.duplicates = None
             except (NoDuplicateException, NoFileFoundException) as e:
                 st.info(str(e))
                 st.session_state.duplicates = None
@@ -480,6 +475,11 @@ class DuplicateFinderUI:
                 st.error("Please check the logs for more details.")
                 logger.error("Scan failed with error: %s", str(e), exc_info=True)
                 st.session_state.duplicates = None
+            finally:
+                if progress_bar is not None:
+                    progress_bar.empty()
+                if status_text is not None:
+                    status_text.empty()
 
 
         if st.session_state.duplicates:

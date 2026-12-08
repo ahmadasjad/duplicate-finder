@@ -175,6 +175,8 @@ class BaseStorageProvider(ABC):
 
         # If similarity is not enabled or threshold is exact, return exact groups
         if not (filters.enable_similarity_detection and filters.similarity_threshold < 1.0):
+            if not exact_groups:
+                raise NoDuplicateException("No duplicate files found in the selected folder.")
             return exact_groups
 
         # Run similarity across remaining files
