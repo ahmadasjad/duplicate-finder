@@ -809,16 +809,25 @@ class GoogleDriveFile(BaseFile):
         return name
 
     def get_content(self, max_bytes: Optional[int] = BaseFile.DEFAULT_MAX_CONTENT_BYTES) -> Optional[bytes]:
-        """GoogleDriveFile does not have content cached by default.
+        """Return file content from payload, prefetched buffer, or Drive/SQLite media cache."""
+        if max_bytes is not None and max_bytes <= 0:
+            return b""
 
-        Returning None avoids attempting content-based comparisons unless provider
-        or caller has populated a 'content' key on the object.
-        """
         content = self.get('content')
+        if not isinstance(content, (bytes, bytearray)):
+            content = self.get('_prefetched_media')
+
+        if not isinstance(content, (bytes, bytearray)):
+            file_id = self.get_id()
+            if getattr(self, "drive", None) is not None and file_id:
+                try:
+                    content = self.drive.get_file_media(file_id=file_id)
+                except Exception:
+                    logger.warning("Failed to get media content for file %s", file_id, exc_info=True)
+                    content = None
+
         if isinstance(content, (bytes, bytearray)):
             if max_bytes is not None:
-                if max_bytes <= 0:
-                    return b""
                 return bytes(content[:max_bytes])
             return bytes(content)
         return None

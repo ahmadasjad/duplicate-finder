@@ -40,12 +40,33 @@ class SimilarityConfig:
 
     def __post_init__(self):
         if self.methods is None:
-            self.methods = [
-                SimilarityMethod.HASH_EXACT,
-                SimilarityMethod.HASH_PERCEPTUAL,
-                SimilarityMethod.CONTENT_TEXT,
-                SimilarityMethod.IMAGE_STRUCTURAL
-            ]
+            if not (
+                self.enable_perceptual_hash
+                or self.enable_content_similarity
+                or self.enable_image_similarity
+                or self.enable_filename_similarity
+            ):
+                self.methods = [
+                    SimilarityMethod.HASH_EXACT,
+                    SimilarityMethod.HASH_PERCEPTUAL,
+                    SimilarityMethod.CONTENT_TEXT,
+                    SimilarityMethod.IMAGE_STRUCTURAL,
+                ]
+                self.enable_perceptual_hash = True
+                self.enable_content_similarity = True
+                self.enable_image_similarity = True
+            else:
+                methods = [SimilarityMethod.HASH_EXACT]
+                if self.enable_perceptual_hash:
+                    methods.append(SimilarityMethod.HASH_PERCEPTUAL)
+                if self.enable_content_similarity:
+                    methods.append(SimilarityMethod.CONTENT_TEXT)
+                    methods.append(SimilarityMethod.CONTENT_BINARY)
+                if self.enable_image_similarity:
+                    methods.append(SimilarityMethod.IMAGE_STRUCTURAL)
+                if self.enable_filename_similarity:
+                    methods.append(SimilarityMethod.FILENAME_FUZZY)
+                self.methods = methods
 
 
 class SimilarityDetector:
@@ -292,6 +313,8 @@ class SimilarityDetector:
 
         for idx, file_obj in enumerate(files):
             if text_only and not file_obj.is_text_file():
+                continue
+            if not text_only and (file_obj.is_image_file() or file_obj.is_text_file()):
                 continue
 
             size = self._get_file_size(file_obj)
@@ -787,6 +810,14 @@ class SimilarityDetector:
 
     def _binary_content_similarity(self, file1: dict, file2: dict) -> float:
         """Calculate bounded similarity for binary files using vectorized byte comparison."""
+        if (
+            file1.is_image_file()
+            or file2.is_image_file()
+            or file1.is_text_file()
+            or file2.is_text_file()
+        ):
+            return 0.0
+
         try:
             max_compare = self._MAX_BINARY_COMPARE_BYTES
             size1 = self._get_file_size(file1)
@@ -936,6 +967,11 @@ class SimilarityDetector:
                     similarity = self._text_content_similarity(file1, file2)
                     if similarity >= self.config.threshold:
                         explanations.append(f"Text content similarity: {similarity:.1%}")
+
+                elif method == SimilarityMethod.CONTENT_BINARY and self.config.enable_content_similarity:
+                    similarity = self._binary_content_similarity(file1, file2)
+                    if similarity >= self.config.threshold:
+                        explanations.append(f"Binary content similarity: {similarity:.1%}")
 
                 elif method == SimilarityMethod.IMAGE_STRUCTURAL and self.config.enable_image_similarity:
                     similarity = self._image_structural_similarity(file1, file2)
