@@ -378,7 +378,11 @@ class DuplicateFinderUI:
                 actions_cols.extend([f"**[{link['text']}]({link['url']})**" for link in extra_info.get('links', [])])
 
         # Add shortcut button if applicable
-        if st.button("Create Shortcut", key=f"shortcut_{file_id}"):
+        if st.button(
+            "Create Shortcut",
+            key=f"shortcut_{file_id}",
+            help="Deletes this file and leaves a shortcut here pointing to the copy you keep.",
+        ):
             self.open_shortcut_modal(storage_provider, file)
 
         # Display all actions in columns
