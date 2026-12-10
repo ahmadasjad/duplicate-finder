@@ -72,12 +72,33 @@ def _write_config_atomic(path: str, content: str) -> bool:
         return False
 
 
+def _serialize_rclone_token(token: dict) -> str:
+    """Normalize an OAuth token dict to the JSON string format expected by rclone."""
+    normalized = {}
+    access_value = token.get("access_token") or token.get("token") or token.get("accessToken")
+    if access_value:
+        normalized["access_token"] = access_value
+    if token.get("refresh_token"):
+        normalized["refresh_token"] = token.get("refresh_token")
+    if token.get("token_type"):
+        normalized["token_type"] = token.get("token_type")
+    if token.get("expiry"):
+        normalized["expiry"] = token.get("expiry")
+    if not normalized and isinstance(token, dict):
+        normalized = token
+    return json.dumps(normalized, separators=(",", ":"))
+
+
 def ensure_rclone_remote(remote_name: str = DEFAULT_REMOTE_NAME) -> bool:
     """
     Ensure an rclone remote exists for `remote_name`. Returns True if the remote
     exists or was created successfully, False otherwise.
     """
     try:
+        # Read credentials and token if available
+        creds = _read_json(CREDENTIALS_FILE) if os.path.exists(CREDENTIALS_FILE) else None
+        token = _read_json(TOKEN_FILE) if os.path.exists(TOKEN_FILE) else None
+
         # If config exists and already contains the remote, attempt to update the token
         if _remote_exists_in_config(RCLONE_CONF_PATH, remote_name):
             logger.debug("rclone_config: remote '%s' already present in %s", remote_name, RCLONE_CONF_PATH)
@@ -97,21 +118,8 @@ def ensure_rclone_remote(remote_name: str = DEFAULT_REMOTE_NAME) -> bool:
                         m2 = re.search(r"(?m)^\[.*\]\s*$", cfg[start:])
                         end = start + m2.start() if m2 else len(cfg)
                         section = cfg[start:end]
-                        # Build normalized token blob (same logic used when creating new config)
                         try:
-                            normalized = {}
-                            access_value = token.get("access_token") or token.get("token") or token.get("accessToken")
-                            if access_value:
-                                normalized["access_token"] = access_value
-                            if token.get("refresh_token"):
-                                normalized["refresh_token"] = token.get("refresh_token")
-                            if token.get("token_type"):
-                                normalized["token_type"] = token.get("token_type")
-                            if token.get("expiry"):
-                                normalized["expiry"] = token.get("expiry")
-                            if not normalized and isinstance(token, dict):
-                                normalized = token
-                            token_blob = json.dumps(normalized, separators=(",", ":"))
+                            token_blob = _serialize_rclone_token(token)
                             token_line = f"token = {token_blob}\n"
                         except Exception:
                             logger.debug("rclone_config: failed to serialize token for remote '%s' during update", remote_name)
@@ -139,10 +147,6 @@ def ensure_rclone_remote(remote_name: str = DEFAULT_REMOTE_NAME) -> bool:
             # No token to update, nothing more to do
             return True
 
-        # Read credentials and token if available
-        creds = _read_json(CREDENTIALS_FILE) if os.path.exists(CREDENTIALS_FILE) else None
-        token = _read_json(TOKEN_FILE) if os.path.exists(TOKEN_FILE) else None
-
         if not creds and not token:
             logger.debug("rclone_config: no credentials or token available to create config for '%s'", remote_name)
             return False
@@ -166,28 +170,7 @@ def ensure_rclone_remote(remote_name: str = DEFAULT_REMOTE_NAME) -> bool:
 
         if token:
             try:
-                # Normalize token to the structure rclone expects.
-                # The app's token.json may use different keys (e.g. "token" instead of "access_token").
-                # Build a minimal dict containing keys rclone understands: access_token, refresh_token, token_type, expiry.
-                normalized = {}
-                # Common possible access token keys from various flows
-                access_value = token.get("access_token") or token.get("token") or token.get("accessToken")
-                if access_value:
-                    normalized["access_token"] = access_value
-                # refresh token
-                if token.get("refresh_token"):
-                    normalized["refresh_token"] = token.get("refresh_token")
-                # token type (optional)
-                if token.get("token_type"):
-                    normalized["token_type"] = token.get("token_type")
-                # expiry (keep as-is if present)
-                if token.get("expiry"):
-                    normalized["expiry"] = token.get("expiry")
-                # If we couldn't map any of the common fields, fall back to writing the original token dict
-                if not normalized and isinstance(token, dict):
-                    normalized = token
-                # rclone expects token to be a JSON blob value (no extra quotes)
-                token_blob = json.dumps(normalized, separators=(",", ":"))
+                token_blob = _serialize_rclone_token(token)
                 lines.append(f"token = {token_blob}")
             except Exception:
                 logger.debug("rclone_config: failed to serialize token for remote '%s'", remote_name)

@@ -5,6 +5,8 @@ import math
 import time
 import pandas as pd
 
+from typing import Any, Optional
+
 import streamlit as st
 
 from app.utils import human_readable_size
@@ -13,8 +15,10 @@ from app.storage_providers.base import ScanFilterOptions
 from app.storage_providers.exceptions import NoDuplicateException, NoFileFoundException
 
 # Optional mount manager for Google Drive (import lazily and handle failure gracefully)
+gdrive_mount_manager: Optional[Any] = None
 try:
-    from app.storage_providers.google_drive import mount_manager as gdrive_mount_manager
+    from app.storage_providers.google_drive import mount_manager as _gdrive_mount_manager
+    gdrive_mount_manager = _gdrive_mount_manager
 except Exception:
     gdrive_mount_manager = None
 
@@ -107,7 +111,7 @@ class DuplicateFinderUI:
                                 if success and mounted:
                                     st.success(f"Mounted at {mount_path}")
                                     st.session_state.gdrive_mounted = True
-                                    st.experimental_rerun()
+                                    st.rerun()
                                 else:
                                     st.error("Failed to mount Google Drive. Check container logs (/var/log/rclone-mount.log).")
                         else:
@@ -116,7 +120,7 @@ class DuplicateFinderUI:
                                 if gdrive_mount_manager.unmount_google_drive():
                                     st.success("Unmounted Google Drive")
                                     st.session_state.gdrive_mounted = False
-                                    st.experimental_rerun()
+                                    st.rerun()
                                 else:
                                     st.error("Failed to unmount Google Drive. Check container logs.")
                 except Exception as e:

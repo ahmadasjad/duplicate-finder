@@ -20,7 +20,7 @@ import shlex
 import signal
 import logging
 import subprocess
-from typing import Optional, Dict
+from typing import Callable, Dict, Optional
 
 from .google_utils import TOKEN_FILE
 
@@ -151,12 +151,14 @@ def mount_google_drive(timeout: int = 30) -> bool:
         logger.debug("Could not inspect token file for refresh_token: %s", exc)
 
     # Ensure rclone remote config exists (best-effort)
+    ensure_rclone_remote: Optional[Callable[[str], bool]] = None
     try:
-        from .rclone_config import ensure_rclone_remote
+        from .rclone_config import ensure_rclone_remote as _ensure_rclone_remote
+        ensure_rclone_remote = _ensure_rclone_remote
     except Exception:
         ensure_rclone_remote = None
 
-    if ensure_rclone_remote:
+    if ensure_rclone_remote is not None:
         try:
             ok = ensure_rclone_remote(RCLONE_REMOTE)
             if not ok:

@@ -6,7 +6,7 @@ import time
 import weakref
 from pathlib import Path
 import logging
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 CACHE_DIR = '.local/.cache'  # Default cache directory

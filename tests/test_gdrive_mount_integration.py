@@ -1,0 +1,122 @@
+"""Regression tests for Google Drive mount integration and post-merge stability."""
+
+import contextlib
+import importlib
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tests._stubs import install_missing_dependency_stubs
+
+install_missing_dependency_stubs()
+
+rclone_mod = importlib.import_module("app.storage_providers.google_drive.rclone_config")
+ui_mod = importlib.import_module("app.ui")
+
+
+class _SessionState(dict):
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __setattr__(self, name, value):
+        self[name] = value
+
+
+class TestGoogleDriveMountIntegration(unittest.TestCase):
+    """Verify rclone config creation/update and UI mount/unmount sidebar behavior."""
+
+    def test_ensure_rclone_remote_creates_and_updates_existing_remote(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            creds_path = os.path.join(tmpdir, "credentials.json")
+            token_path = os.path.join(tmpdir, "token.json")
+            conf_path = os.path.join(tmpdir, "rclone.conf")
+
+            with open(creds_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"installed": {"client_id": "cid-1", "client_secret": "csec-1"}},
+                    f,
+                )
+            with open(token_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"token": "access-1", "refresh_token": "refresh-1", "token_type": "Bearer"},
+                    f,
+                )
+
+            with (
+                patch.object(rclone_mod, "CREDENTIALS_FILE", creds_path),
+                patch.object(rclone_mod, "TOKEN_FILE", token_path),
+                patch.object(rclone_mod, "RCLONE_CONF_PATH", conf_path),
+            ):
+                self.assertTrue(rclone_mod.ensure_rclone_remote("gdrive"))
+                with open(conf_path, "r", encoding="utf-8") as f:
+                    initial_conf = f.read()
+                self.assertIn("[gdrive]", initial_conf)
+                self.assertIn('"access_token":"access-1"', initial_conf)
+
+                # Update token and re-run ensure_rclone_remote for an already-configured remote
+                with open(token_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"access_token": "access-2", "refresh_token": "refresh-1"},
+                        f,
+                    )
+                self.assertTrue(rclone_mod.ensure_rclone_remote("gdrive"))
+                with open(conf_path, "r", encoding="utf-8") as f:
+                    updated_conf = f.read()
+                self.assertIn('"access_token":"access-2"', updated_conf)
+                self.assertNotIn('"access_token":"access-1"', updated_conf)
+
+    def test_render_sidebar_mount_and_unmount_use_st_rerun(self):
+        for initial_mounted, action_fn, expected_mounted in (
+            (False, "mount_google_drive", True),
+            (True, "unmount_google_drive", False),
+        ):
+            fake_st = unittest.mock.MagicMock()
+            fake_st.sidebar = contextlib.nullcontext()
+            fake_st.session_state = _SessionState(previous_provider=None, per_page=5)
+            fake_st.selectbox.return_value = "Google Drive"
+            fake_st.button.return_value = True
+            # Ensure st.experimental_rerun is absent like in modern Streamlit
+            del fake_st.experimental_rerun
+
+            fake_mount_mgr = unittest.mock.MagicMock()
+            if not initial_mounted:
+                fake_mount_mgr.get_mount_status.side_effect = [
+                    {"mounted": False, "mount_path": "/mnt/gdrive"},
+                    {"mounted": True, "mount_path": "/mnt/gdrive"},
+                ]
+                fake_mount_mgr.mount_google_drive.return_value = True
+            else:
+                fake_mount_mgr.get_mount_status.return_value = {
+                    "mounted": True,
+                    "mount_path": "/mnt/gdrive",
+                }
+                fake_mount_mgr.unmount_google_drive.return_value = True
+
+            fake_provider = unittest.mock.MagicMock()
+            fake_provider.authenticate.return_value = True
+
+            ui = ui_mod.DuplicateFinderUI.__new__(ui_mod.DuplicateFinderUI)
+            ui.render_display_settings = lambda: None
+
+            with (
+                patch.object(ui_mod, "st", fake_st),
+                patch.object(ui_mod, "gdrive_mount_manager", fake_mount_mgr),
+            ):
+                selected = ui.render_sidebar(
+                    {"Google Drive": fake_provider},
+                    {"Google Drive": {"requires_auth": True}},
+                )
+
+            self.assertEqual(selected, "Google Drive")
+            getattr(fake_mount_mgr, action_fn).assert_called_once()
+            self.assertEqual(fake_st.session_state.gdrive_mounted, expected_mounted)
+            fake_st.rerun.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
