@@ -65,8 +65,9 @@ class GoogleService():
     def _setup_credentials(self):
         """Setup Google Drive API credentials"""
         # Check if credentials are already stored in session state
-        if 'gdrive_credentials' in st.session_state:
-            self.credentials = st.session_state.gdrive_credentials
+        creds = getattr(st.session_state, 'gdrive_credentials', None)
+        if creds:
+            self.credentials = creds
             self.authenticated = True
             self._build_service()
 
@@ -151,7 +152,7 @@ class GoogleService():
             )
             flow.redirect_uri = 'urn:ietf:wg:oauth:2.0:oob'  # For manual copy-paste flow
 
-            auth_url, _ = flow.authorization_url(prompt='consent')
+            auth_url, _ = flow.authorization_url(prompt='select_account consent')
             code_verifier = getattr(flow, 'code_verifier', None)
             self._oauth_code_verifier = code_verifier
             try:
@@ -313,6 +314,66 @@ This error usually means your app is in testing mode and you need to add your em
 
     def is_user_authenticated(self):
         return self.authenticated
+
+    def disconnect(self, *, start_auth_flow: bool = True) -> None:
+        """Disconnect the active Google Drive account and clear cached account state."""
+        # Unmount rclone mount if active so the old account isn't left mounted
+        try:
+            from . import mount_manager
+
+            status = mount_manager.get_mount_status()
+            if isinstance(status, dict) and status.get("mounted"):
+                mount_manager.unmount_google_drive()
+        except Exception:
+            logger.debug("Mount cleanup skipped/failed while switching Google Drive account", exc_info=True)
+
+        # Remove saved OAuth token so the next rerun doesn't auto-reauthenticate the old account
+        try:
+            if os.path.exists(TOKEN_FILE):
+                os.remove(TOKEN_FILE)
+        except Exception as exc:
+            logger.warning("Failed to remove token file %s: %s", TOKEN_FILE, exc)
+
+        # Clear Drive cache so cached 'root' folders/files never leak across Google accounts
+        drive_cache = getattr(self, "drive_cache", None)
+        if drive_cache is not None and hasattr(drive_cache, "clear_cache"):
+            drive_cache.clear_cache()
+
+        # Reset service state
+        self.authenticated = False
+        self.credentials = None
+        self.service = None
+        self._built_with_credentials = False
+        self._service_creator_tid = None
+        self._oauth_code_verifier = None
+        thread_local = getattr(self, "_thread_local", None)
+        if thread_local is not None:
+            thread_local.service = None
+        if hasattr(self, "folder_id_to_path") and isinstance(self.folder_id_to_path, dict):
+            self.folder_id_to_path.clear()
+        if hasattr(self, "folder_path_to_id") and isinstance(self.folder_path_to_id, dict):
+            self.folder_path_to_id.clear()
+        self.root_folder_id = None
+
+        # Clear Streamlit session state for auth and previous account scan results
+        try:
+            if hasattr(st, "session_state") and st.session_state is not None:
+                for key in ("gdrive_credentials", "gdrive_auth_code"):
+                    try:
+                        if key in st.session_state:
+                            del st.session_state[key]
+                    except TypeError:
+                        pass
+                st.session_state.gdrive_credentials = None
+                st.session_state.is_authenticated = False
+                st.session_state.gdrive_mounted = False
+                st.session_state.gdrive_auth_url = None
+                st.session_state.gdrive_code_verifier = None
+                st.session_state.gdrive_auth_flow = bool(start_auth_flow)
+                st.session_state.duplicates = None
+                st.session_state.page = 0
+        except Exception:
+            logger.debug("Session state reset skipped while disconnecting Google Drive", exc_info=True)
 
     def get_file_service(self):
         logger.debug("Getting Google Drive file service")

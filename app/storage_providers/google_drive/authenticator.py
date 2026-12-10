@@ -127,8 +127,14 @@ class GoogleAuthenticator:
                     st.session_state.gdrive_auth_flow = False
                     st.rerun()
             return True
-        if st.button("🔄 Refresh Authentication", type="primary"):
-            st.rerun()
+        col1, col2 = st.columns([1, 1])
+        with col1:
+            if st.button("🔄 Refresh Authentication", type="primary", key="gdrive_refresh_auth"):
+                st.rerun()
+        with col2:
+            if st.button("🔄 Change Account", key="gdrive_change_account_unauth"):
+                self.google_service.disconnect(start_auth_flow=True)
+                st.rerun()
         return True
 
     def get_user_info(self):

@@ -69,6 +69,18 @@ class DriveCache:
                 ]
             conn.close()
 
+    def _close_all_connections(self) -> None:
+        """Close all tracked SQLite connections on a best-effort basis."""
+        self.close()
+        with self._conn_lock:
+            for _, conn in self._thread_conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._thread_conns.clear()
+        self._local.conn = None
+
     def _init_db(self):
         with self._get_connection() as conn:
             # Table for file contents cache
@@ -483,3 +495,34 @@ class DriveCache:
                 logger.debug("Deleted cache entries for file_id=%s (including media, thumbs, similarity and file_cache refs)", file_id)
         except Exception as e:
             logger.exception("Failed to delete cache for file %s: %s", file_id, e)
+
+    def clear_cache(self) -> None:
+        """Clear all cached Google Drive metadata, media, and similarity entries."""
+        try:
+            self._close_all_connections()
+            unlinked_all = True
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                path = Path(f"{self.db_path}{suffix}")
+                if path.exists():
+                    try:
+                        path.unlink()
+                    except OSError as unlink_err:
+                        logger.warning("Could not unlink %s: %s", path, unlink_err)
+                        unlinked_all = False
+
+            if not unlinked_all and self.db_path.exists():
+                with self._get_connection() as conn:
+                    for table in (
+                        "media_storage",
+                        "similarity_cache",
+                        "file_details",
+                        "file_cache",
+                        "folder_cache",
+                    ):
+                        conn.execute(f"DELETE FROM {table}")
+                    conn.commit()
+            else:
+                self._init_db()
+            logger.debug("Cleared DriveCache")
+        except Exception as e:
+            logger.exception("Failed to clear DriveCache: %s", e)

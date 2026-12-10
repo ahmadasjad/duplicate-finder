@@ -129,6 +129,10 @@ class GoogleDriveProvider(BaseStorageProvider):
         logger.debug("Checking Google Drive authentication")
         return self.google_service.authenticate()
 
+    def switch_account(self) -> None:
+        """Sign out of the current Google Drive account and initiate re-authentication."""
+        self.google_service.disconnect(start_auth_flow=True)
+
     def _check_dependencies(self):
         """Check for required Google Drive dependencies and credentials file."""
         if not os.path.exists(CREDENTIALS_FILE):
@@ -187,10 +191,20 @@ class GoogleDriveProvider(BaseStorageProvider):
                 return None
             return None
         user_info = self.authenticator.get_user_info()
-        if user_info:
-            st.success(f"✅ Connected to Google Drive as **{user_info['name']}** ({user_info['email']})")
-        else:
-            st.success("✅ Connected to Google Drive")
+        status_col, action_col = st.columns([4, 1])
+        with status_col:
+            if user_info:
+                st.success(f"✅ Connected to Google Drive as **{user_info['name']}** ({user_info['email']})")
+            else:
+                st.success("✅ Connected to Google Drive")
+        with action_col:
+            if st.button(
+                "🔄 Change Account",
+                key="gdrive_change_account",
+                help="Sign out of the current Google Drive account and connect another one.",
+            ):
+                self.switch_account()
+                st.rerun()
         try:
             folders, _ = self._run_coroutine(self.google_service.get_folders(parent_folder_id='root', per_page=50))
             folders = [{"name": f"My Drive/{folder['name']}", "id": folder['id']} for folder in folders]
