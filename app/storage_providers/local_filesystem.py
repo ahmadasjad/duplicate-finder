@@ -10,7 +10,6 @@ import cv2
 from app.file_operations import is_file_shortcut, is_file_hidden, is_file_for_system
 from app.utils import get_file_info
 from app.preview import preview_file_inline
-from app.similarity import SimilarityDetector, SimilarityConfig, SimilarityMethod
 from .base import BaseStorageProvider, ScanFilterOptions, BaseFile
 from .exceptions import NoDuplicateException, NoFileFoundException
 
@@ -20,6 +19,8 @@ logger = logging.getLogger(__name__)
 class LocalFile(BaseFile):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._md5_stamp: Optional[Tuple[int, int]] = None
+        self._md5_hash: Optional[str] = None
 
     def get_id(self) -> str:
         return self.get('path', '')
@@ -36,21 +37,35 @@ class LocalFile(BaseFile):
         return base_name
 
     def get_file_hash(self) -> Optional[str]:
-        """Compute MD5 hash of a file."""
+        """Compute MD5 hash of a file, caching by (size, mtime_ns)."""
+        file_path = self.get_path()
+        if not file_path:
+            return None
         try:
+            stat = os.stat(file_path)
+            stamp = (stat.st_size, stat.st_mtime_ns)
+            cached_hash = getattr(self, "_md5_hash", None)
+            if cached_hash and getattr(self, "_md5_stamp", None) == stamp:
+                return cached_hash
+
             hash_obj = hashlib.md5()
-            with open(self.get_path(), 'rb') as f:
-                for chunk in iter(lambda: f.read(4096), b""):
+            with open(file_path, 'rb') as f:
+                for chunk in iter(lambda: f.read(65536), b""):
                     hash_obj.update(chunk)
-            return hash_obj.hexdigest()
+            digest = hash_obj.hexdigest()
+            self._md5_stamp = stamp
+            self._md5_hash = digest
+            return digest
         except (OSError, IOError):
             return None
 
-    def get_content(self) -> Optional[bytes]:
-        """Return file content as bytes. Reads from path obtained via get_path."""
+    def get_content(self, max_bytes: Optional[int] = BaseFile.DEFAULT_MAX_CONTENT_BYTES) -> Optional[bytes]:
+        """Return up to max_bytes of file content (or entire file if max_bytes is None)."""
+        if max_bytes is not None and max_bytes <= 0:
+            return b""
         try:
             with open(self.get_path(), 'rb') as f:
-                return f.read()
+                return f.read() if max_bytes is None else f.read(max_bytes)
         except (OSError, IOError) as e:
             logger.debug(f"Error reading file content for {self.get_path()}: {e}")
             return None
@@ -184,9 +199,16 @@ class LocalFileSystemProvider(BaseStorageProvider):
         file_dict: dict[str, list[dict]] = {}
         total_files = len(all_files)
 
+        use_file_cache = (
+            type(self).get_file_hash is LocalFileSystemProvider.get_file_hash
+            and "get_file_hash" not in self.__dict__
+        )
         for index, file_info in enumerate(all_files):
-            file_path = file_info['path']
-            file_hash = self.get_file_hash(file_path)
+            if use_file_cache and isinstance(file_info, LocalFile):
+                file_hash = file_info.get_file_hash()
+            else:
+                file_path = file_info['path']
+                file_hash = self.get_file_hash(file_path)
             if file_hash:
                 file_dict.setdefault(file_hash, []).append(file_info)
 
@@ -253,7 +275,8 @@ class LocalFileSystemProvider(BaseStorageProvider):
             if update_progress:
                 update_progress(0.1, f"Found {len(all_files)} files. Analyzing for duplicates...")
 
-            return self.find_duplicates(all_files, filters, update_progress=update_progress)
+            analysis_progress = self._make_progress_range(update_progress, 0.1, 1.0)
+            return self.find_duplicates(all_files, filters, update_progress=analysis_progress)
 
         except (NoFileFoundException, NoDuplicateException) as e:
             raise e  # Forward the exception
@@ -326,18 +349,3 @@ class LocalFileSystemProvider(BaseStorageProvider):
     def get_scan_success_msg(self, duplicate_groups: int, duplicate_files: int) -> str:
         """Returns custom success message after scan completion"""
         return f"Found {duplicate_groups} groups of similar/duplicate files containing {duplicate_files} total files."
-
-    def get_similarity_explanation(self, file1: dict, file2: dict, filters: ScanFilterOptions) -> str:
-        """Get explanation of why two files are considered similar."""
-        if not filters.enable_similarity_detection or filters.similarity_threshold >= 1.0:
-            return "Identical files (same hash)"
-
-        similarity_config = SimilarityConfig(
-            threshold=filters.similarity_threshold,
-            enable_perceptual_hash=filters.enable_perceptual_hash,
-            enable_content_similarity=filters.enable_content_similarity,
-            enable_image_similarity=filters.enable_image_similarity,
-            enable_filename_similarity=filters.enable_filename_similarity
-        )
-        detector = SimilarityDetector(similarity_config)
-        return detector.get_similarity_explanation(file1, file2)

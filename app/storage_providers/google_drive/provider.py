@@ -105,6 +105,13 @@ class GoogleDriveProvider(BaseStorageProvider):
                     error_holder["error"] = exc
                 finally:
                     new_loop.close()
+                    gs = getattr(self, "google_service", None)
+                    drive_cache = getattr(gs, "drive_cache", None) if gs is not None else None
+                    if drive_cache is not None and hasattr(drive_cache, "close"):
+                        try:
+                            drive_cache.close()
+                        except Exception:
+                            pass
 
             thread = Thread(target=runner, daemon=True)
             thread.start()
@@ -224,16 +231,24 @@ class GoogleDriveProvider(BaseStorageProvider):
         # Configuration for batch processing
         BATCH_SIZE = GDRIVE_PREFETCH_BATCH_SIZE
 
-        file_ids = [
-            file_obj.get('id')
-            for file_obj in files
-            if isinstance(file_obj, dict) and file_obj.get('id')
-        ]
+        file_ids: List[str] = []
+        mime_types: Dict[str, Optional[str]] = {}
+        for file_obj in files:
+            if not isinstance(file_obj, dict):
+                continue
+            file_id = file_obj.get('id')
+            if not file_id or file_id in mime_types:
+                continue
+            file_ids.append(file_id)
+            mime_types[file_id] = file_obj.get('mimeType')
         if not file_ids:
             return
 
-        progress_offset = 0.02
-        progress_span = self._SCAN_MEDIA_PREFETCH_PROGRESS_PORTION
+        progress_offset = 0.05
+        progress_span = min(
+            self._clamp_progress(self._SCAN_MEDIA_PREFETCH_PROGRESS_PORTION),
+            1.0 - progress_offset,
+        )
 
         if update_progress:
             update_progress(progress_offset, f"Prefetching media for {len(file_ids)} files...")
@@ -241,8 +256,11 @@ class GoogleDriveProvider(BaseStorageProvider):
         def progress_callback(progress: float, status: Optional[str]):
             if not update_progress:
                 return
-            scaled = progress_offset + progress_span * progress
-            update_progress(min(scaled, 0.95), status or "Downloading media from Google Drive")
+            scaled = progress_offset + progress_span * self._clamp_progress(progress)
+            update_progress(
+                self._clamp_progress(min(scaled, progress_offset + progress_span)),
+                status or "Downloading media from Google Drive",
+            )
 
         # Process files in batches
         for i in range(0, len(file_ids), BATCH_SIZE):
@@ -250,61 +268,46 @@ class GoogleDriveProvider(BaseStorageProvider):
             batch_progress = i / len(file_ids)
 
             if update_progress:
-                update_progress(progress_offset + progress_span * batch_progress,
-                              f"Downloading batch {i//BATCH_SIZE + 1}/{(len(file_ids) + BATCH_SIZE - 1)//BATCH_SIZE}...")
+                update_progress(
+                    self._clamp_progress(progress_offset + progress_span * batch_progress),
+                    f"Downloading batch {i//BATCH_SIZE + 1}/{(len(file_ids) + BATCH_SIZE - 1)//BATCH_SIZE}...",
+                )
 
             try:
-                # Check cache first for each file in batch
-                uncached_ids = []
-                for file_id in batch:
-                    cached_media = self.google_service.drive_cache.get_cached_media(file_id)
-                    if cached_media is not None:
-                        # If found in cache, update the file object with reference
-                        for file_obj in files:
-                            if file_obj.get('id') == file_id:
-                                file_obj['_prefetched_media'] = cached_media
-                                break
-                    else:
-                        uncached_ids.append(file_id)
+                # Warm SQLite disk cache without loading already-cached blobs or
+                # retaining raw media buffers in memory on scanned file dicts.
+                uncached_ids = [
+                    file_id
+                    for file_id in batch
+                    if not self.google_service.drive_cache.has_cached_media(file_id)
+                ]
 
-                # Only fetch uncached files
                 if uncached_ids:
-                    media_map = self._run_coroutine(
+                    batch_mime_types = {fid: mime_types.get(fid) for fid in uncached_ids}
+                    self._run_coroutine(
                         self.google_service.prefetch_media(
                             uncached_ids,
                             is_thumbnail=False,
-                            progress_callback=lambda p, s: progress_callback(batch_progress + (p * len(uncached_ids)/len(file_ids)), s),
+                            cache_only=True,
+                            mime_types=batch_mime_types,
+                            progress_callback=lambda p, s: progress_callback(
+                                batch_progress + (p * len(uncached_ids) / len(file_ids)),
+                                s,
+                            ),
                         )
-                    ) or {}
-
-                    # Store fetched media in cache and update file objects with references
-                    for file_obj in files[i:i + BATCH_SIZE]:
-                        file_id = file_obj.get('id')
-                        if not file_id or file_id not in media_map:
-                            continue
-
-                        media_bytes = media_map.get(file_id)
-                        if media_bytes is not None:
-                            # Store in cache instead of memory
-                            self.google_service.drive_cache.cache_media(
-                                file_id,
-                                file_obj.get('mimeType'),
-                                media_bytes
-                            )
-                            # Update file object with reference to the same media bytes
-                            file_obj['_prefetched_media'] = media_bytes
+                    )
 
             except Exception as exc:
                 logger.exception("Failed to prefetch batch of Google Drive media: %s", exc)
                 continue
 
         if update_progress:
-            update_progress(progress_offset + progress_span, "Media download completed")
+            update_progress(self._clamp_progress(progress_offset + progress_span), "Media download completed")
 
     def _apply_file_filters(self, file_info, filters: ScanFilterOptions):
         """Apply filters to a file and return skip reason if any, else None"""
         file_name = file_info.get('name', '')
-        file_size_bytes = int(file_info.get('size', 0))
+        file_size_bytes = int(file_info.get('size') or 0)
         file_size_kb = file_size_bytes / 1024
         if filters.exclude_hidden and file_name.startswith('.'):
             return "hidden file"
@@ -317,7 +320,7 @@ class GoogleDriveProvider(BaseStorageProvider):
     def group_by_hash(self, file_info, file_dict, skipped_no_hash):
         """Process a single file: calculate hash, group, and update counters"""
         file_name = file_info.get('name', '')
-        file_size_bytes = int(file_info.get('size', 0))
+        file_size_bytes = int(file_info.get('size') or 0)
         file_hash = file_info.get('md5Checksum')
         if not file_hash:
             file_hash = f"fallback_{file_name}_{file_size_bytes}"
@@ -325,13 +328,12 @@ class GoogleDriveProvider(BaseStorageProvider):
 
         if file_hash not in file_dict:
             file_dict[file_hash] = []
-        file_data ={
+        file_info.update({
             'url': file_info.get('webViewLink', ''),
             'has_md5': bool(file_info.get('md5Checksum')),
-            'md5_hash': file_info.get('md5Checksum', file_hash)
-        }
-        file_data.update(file_info)
-        file_dict[file_hash].append(file_data)
+            'md5_hash': file_info.get('md5Checksum', file_hash),
+        })
+        file_dict[file_hash].append(file_info)
 
         return skipped_no_hash
 
@@ -400,16 +402,29 @@ class GoogleDriveProvider(BaseStorageProvider):
             if total_files == 0:
                 raise NoFileFoundException("No files found in the selected folder")
 
+            filtered_files = [
+                file_info for file_info in all_files
+                if self._apply_file_filters(file_info, filters) is None
+            ]
+            if not filtered_files:
+                raise NoFileFoundException("No files matching the scan filters found in the selected folder")
+
             # Only prefetch media if similarity detection is enabled and threshold < 1
             if filters.enable_similarity_detection and filters.similarity_threshold < 1.0:
-                self._prefetch_media_for_scan(all_files, update_progress=update_progress)
+                self._prefetch_media_for_scan(filtered_files, update_progress=update_progress)
+                prefetch_end = self._clamp_progress(
+                    0.05 + self._clamp_progress(self._SCAN_MEDIA_PREFETCH_PROGRESS_PORTION)
+                )
+                analysis_start = max(0.25, prefetch_end) if prefetch_end < 0.99 else prefetch_end
             else:
                 logger.debug("Skipping media prefetch - exact matching or similarity detection disabled")
+                analysis_start = 0.25
 
             if update_progress:
-                update_progress(0.25, f"Found {total_files} files. Analyzing for duplicates...")
+                update_progress(analysis_start, f"Found {len(filtered_files)} files. Analyzing for duplicates...")
 
-            return self.find_duplicates(all_files, filters, update_progress=update_progress)
+            analysis_progress = self._make_progress_range(update_progress, analysis_start, 1.0)
+            return self.find_duplicates(filtered_files, filters, update_progress=analysis_progress)
         except (NoDuplicateException, NoFileFoundException) as e:
             raise e # forward the exception
         except Exception as e:
@@ -533,13 +548,23 @@ class GoogleDriveProvider(BaseStorageProvider):
             return {}
 
         storage_key = '_prefetched_thumbnail' if thumbnails_only else '_prefetched_media'
+        max_memory_bytes = max(0, int(GDRIVE_PREFETCH_MAX_MEMORY_MB)) * 1024 * 1024
+        retained_bytes = 0
         for file_id, content in results.items():
             if content is None:
                 continue
             target = file_map.get(file_id)
             if target is None:
                 continue
+            if max_memory_bytes <= 0 or retained_bytes + len(content) > max_memory_bytes:
+                logger.debug(
+                    "Skipping in-memory attachment for %s: prefetch memory budget (%d MB) reached",
+                    file_id,
+                    GDRIVE_PREFETCH_MAX_MEMORY_MB,
+                )
+                continue
             target[storage_key] = content
+            retained_bytes += len(content)
 
         return results
 
@@ -637,8 +662,6 @@ class GoogleDriveProvider(BaseStorageProvider):
 
         try:
             file_content = self.google_service.get_file_media(file_id=file_id)
-            if file_content:
-                file['_prefetched_media'] = file_content
             return self._create_image_thumbnail(file_content, file_name) if file_content else False
         except Exception as e:
             logger.exception(e)
@@ -681,7 +704,6 @@ class GoogleDriveProvider(BaseStorageProvider):
         try:
             pdf_content = self.google_service.get_file_media(file_id=file_id)
             if pdf_content:
-                file['_prefetched_media'] = pdf_content
                 from ...preview import preview_blob_inline
                 preview_blob_inline(pdf_content, 'pdf')
         except Exception as e:
@@ -768,16 +790,10 @@ class GoogleDriveFile(BaseFile):
         ext = os.path.splitext(file_path)[1].lower()
         return ext
 
-    def get_file_hash(self) -> str:
-        """Return MD5 if available, otherwise a deterministic fallback like provider.group_by_hash."""
-        # Prefer explicit MD5 checksum provided by Drive metadata
+    def get_file_hash(self) -> Optional[str]:
+        """Return MD5 checksum if available, or None when Drive metadata lacks one."""
         md5 = self.get('md5Checksum') or self.get('md5_hash') or self.get('md5')
-        if md5:
-            return str(md5)
-        # Fallback: use name+size so grouping logic remains consistent with provider
-        name = self.get('name', '')
-        size = int(self.get('size', 0))
-        return f"fallback_{name}_{size}"
+        return str(md5) if md5 else None
 
     def get_name(self, with_extension: bool = True) -> str:
         """Return display name for the Drive file."""
@@ -786,14 +802,27 @@ class GoogleDriveFile(BaseFile):
             name = os.path.splitext(name)[0]
         return name
 
-    def get_content(self) -> Optional[bytes]:
-        """GoogleDriveFile does not have content cached by default.
+    def get_content(self, max_bytes: Optional[int] = BaseFile.DEFAULT_MAX_CONTENT_BYTES) -> Optional[bytes]:
+        """Return file content from payload, prefetched buffer, or Drive/SQLite media cache."""
+        if max_bytes is not None and max_bytes <= 0:
+            return b""
 
-        Returning None avoids attempting content-based comparisons unless provider
-        or caller has populated a 'content' key on the object.
-        """
         content = self.get('content')
+        if not isinstance(content, (bytes, bytearray)):
+            content = self.get('_prefetched_media')
+
+        if not isinstance(content, (bytes, bytearray)):
+            file_id = self.get_id()
+            if getattr(self, "drive", None) is not None and file_id:
+                try:
+                    content = self.drive.get_file_media(file_id=file_id)
+                except Exception:
+                    logger.warning("Failed to get media content for file %s", file_id, exc_info=True)
+                    content = None
+
         if isinstance(content, (bytes, bytearray)):
+            if max_bytes is not None:
+                return bytes(content[:max_bytes])
             return bytes(content)
         return None
 
