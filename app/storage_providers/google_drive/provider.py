@@ -801,7 +801,7 @@ class GoogleDriveFile(BaseFile):
             name = os.path.splitext(name)[0]
         return name
 
-    def get_content(self) -> Optional[bytes]:
+    def get_content(self, max_bytes: Optional[int] = BaseFile.DEFAULT_MAX_CONTENT_BYTES) -> Optional[bytes]:
         """GoogleDriveFile does not have content cached by default.
 
         Returning None avoids attempting content-based comparisons unless provider
@@ -809,6 +809,10 @@ class GoogleDriveFile(BaseFile):
         """
         content = self.get('content')
         if isinstance(content, (bytes, bytearray)):
+            if max_bytes is not None:
+                if max_bytes <= 0:
+                    return b""
+                return bytes(content[:max_bytes])
             return bytes(content)
         return None
 

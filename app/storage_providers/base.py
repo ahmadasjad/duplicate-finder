@@ -236,6 +236,8 @@ class BaseStorageProvider(ABC):
 
 
 class BaseFile(dict, ABC):
+    DEFAULT_MAX_CONTENT_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tiff', '.webp'}
@@ -262,8 +264,8 @@ class BaseFile(dict, ABC):
         pass
 
     @abstractmethod
-    def get_content(self) -> Optional[bytes]:
-        """Return file content as bytes, or None if unavailable."""
+    def get_content(self, max_bytes: Optional[int] = DEFAULT_MAX_CONTENT_BYTES) -> Optional[bytes]:
+        """Return up to max_bytes of file content (unbounded if None), or None if unavailable."""
         pass
 
     @abstractmethod

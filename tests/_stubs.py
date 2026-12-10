@@ -30,6 +30,24 @@ def _ensure_module(name: str, attrs: dict | None = None) -> types.ModuleType:
     return module
 
 
+class _StubByteArray(bytes):
+    """Minimal sequence wrapper mimicking numpy 1D uint8 array equality for frombuffer."""
+
+    def __eq__(self, other):  # type: ignore[override]
+        return [a == b for a, b in zip(self, other)]
+
+
+def _stub_frombuffer(buf, dtype=None, count=-1):
+    raw = memoryview(buf).tobytes()
+    if count is not None and count >= 0:
+        raw = raw[:count]
+    return _StubByteArray(raw)
+
+
+def _stub_count_nonzero(values):
+    return sum(1 for v in values if v)
+
+
 def install_missing_dependency_stubs() -> None:
     """Install minimal stubs for third-party packages absent from the active Python env."""
     _ensure_module(
@@ -61,7 +79,16 @@ def install_missing_dependency_stubs() -> None:
     _ensure_module("magic")
     _ensure_module("dotenv", {"load_dotenv": lambda *a, **kw: None})
     _ensure_module("cv2", {"INTER_AREA": 3, "resize": lambda img, dsize, **kw: img})
-    _ensure_module("numpy", {"ndarray": object, "float64": float})
+    _ensure_module(
+        "numpy",
+        {
+            "ndarray": object,
+            "float64": float,
+            "uint8": int,
+            "frombuffer": _stub_frombuffer,
+            "count_nonzero": _stub_count_nonzero,
+        },
+    )
     _ensure_module(
         "requests",
         {

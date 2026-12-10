@@ -45,11 +45,13 @@ class LocalFile(BaseFile):
         except (OSError, IOError):
             return None
 
-    def get_content(self) -> Optional[bytes]:
-        """Return file content as bytes. Reads from path obtained via get_path."""
+    def get_content(self, max_bytes: Optional[int] = BaseFile.DEFAULT_MAX_CONTENT_BYTES) -> Optional[bytes]:
+        """Return up to max_bytes of file content (or entire file if max_bytes is None)."""
+        if max_bytes is not None and max_bytes <= 0:
+            return b""
         try:
             with open(self.get_path(), 'rb') as f:
-                return f.read()
+                return f.read() if max_bytes is None else f.read(max_bytes)
         except (OSError, IOError) as e:
             logger.debug(f"Error reading file content for {self.get_path()}: {e}")
             return None

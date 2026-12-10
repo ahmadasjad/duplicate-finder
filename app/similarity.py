@@ -51,6 +51,11 @@ class SimilarityConfig:
 class SimilarityDetector:
     """Detects similar files using various algorithms."""
 
+    _MAX_TEXT_COMPARE_BYTES = 512 * 1024
+    _MAX_BINARY_COMPARE_BYTES = 1024 * 1024
+    _MAX_DIFFLIB_CHARS = 50_000
+    _MAX_DIFFLIB_LINES = 5_000
+
     def __init__(self, config: SimilarityConfig, cache_manager=None):
         self.config = config
         self._image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tiff', '.webp'}
@@ -62,11 +67,13 @@ class SimilarityDetector:
             from app.storage_providers.google_drive.cache_manager import DriveCache
             self.cache_manager = DriveCache()
 
-        # Performance optimization: Cache feature vectors and per-file decoded image artifacts
+        # Performance optimization: Cache feature vectors and per-file decoded/content artifacts
         self._feature_cache = {}
         self._perceptual_hash_cache: Dict[str, Optional[int]] = {}
         self._structural_image_cache: "OrderedDict[str, Optional[np.ndarray]]" = OrderedDict()
         self._structural_cache_max_entries = 128
+        self._content_cache: "OrderedDict[Tuple[str, int], Optional[bytes]]" = OrderedDict()
+        self._content_cache_max_entries = 64
         self._optimization_threshold = 100  # Use optimized algorithm for large file sets
 
     def close(self) -> None:
@@ -273,8 +280,8 @@ class SimilarityDetector:
                     return vector
 
             elif file_type == "text" and file.is_text_file():
-                # Use text content features
-                content = file.get_content()
+                # Use bounded text content features
+                content = self._read_bounded_content(file, self._MAX_TEXT_COMPARE_BYTES)
                 if content:
                     text = content.decode('utf-8', errors='ignore')
                     # Simple features: length, line count, avg line length
@@ -289,8 +296,10 @@ class SimilarityDetector:
 
             else:
                 # For other files, use file size and name similarity as features
-                content = file.get_content()
-                size = len(content) if content else 0
+                size = self._get_file_size(file)
+                if size is None:
+                    content = self._read_bounded_content(file, self._MAX_BINARY_COMPARE_BYTES)
+                    size = len(content) if content else 0
                 name = file.get_name(with_extension=False).lower()
 
                 # Simple features based on size and name length
@@ -586,49 +595,154 @@ class SimilarityDetector:
                 cache[file_id] = None
             return None
 
+    @staticmethod
+    def _get_file_size(file_obj) -> Optional[int]:
+        """Return known byte size from metadata or filesystem without reading content."""
+        if isinstance(file_obj, dict):
+            raw_size = file_obj.get("size")
+            if raw_size is not None:
+                try:
+                    parsed = int(raw_size)
+                    if parsed >= 0:
+                        return parsed
+                except (TypeError, ValueError):
+                    pass
+            path = file_obj.get("path")
+            if isinstance(path, str) and path:
+                try:
+                    return os.path.getsize(path)
+                except OSError:
+                    pass
+        return None
+
+    def _read_bounded_content(self, file_obj, max_bytes: int) -> Optional[bytes]:
+        """Read up to max_bytes via file_obj.get_content with bounded LRU caching."""
+        if max_bytes <= 0:
+            return b""
+
+        cache = getattr(self, "_content_cache", None)
+        max_entries = getattr(self, "_content_cache_max_entries", 64)
+        file_id = file_obj.get_id() if hasattr(file_obj, "get_id") else None
+        cache_key = (file_id, max_bytes) if file_id is not None else None
+
+        if cache is not None and cache_key is not None and cache_key in cache:
+            cache.move_to_end(cache_key)
+            return cache[cache_key]
+
+        try:
+            data = file_obj.get_content(max_bytes=max_bytes)
+        except TypeError:
+            data = file_obj.get_content()
+
+        if data is not None and len(data) > max_bytes:
+            data = data[:max_bytes]
+
+        if cache is not None and cache_key is not None:
+            self._store_structural_cache(cache, cache_key, data, max_entries)
+        return data
+
     def _text_content_similarity(self, file1: dict, file2: dict) -> float:
-        """Calculate similarity for text files using difflib."""
+        """Calculate bounded similarity for text files using difflib."""
         if not file1.is_text_file() or not file2.is_text_file():
             return 0.0
 
         try:
-            content1_bytes = file1.get_content() or b""
-            content2_bytes = file2.get_content() or b""
-            content1 = content1_bytes.decode('utf-8', errors='ignore')
-            content2 = content2_bytes.decode('utf-8', errors='ignore')
+            max_bytes = self._MAX_TEXT_COMPARE_BYTES
+            size1 = self._get_file_size(file1)
+            size2 = self._get_file_size(file2)
 
-            # Use difflib to calculate similarity
-            similarity = difflib.SequenceMatcher(None, content1, content2).ratio()
-            return similarity
+            if size1 is not None and size2 is not None:
+                if size1 == 0 and size2 == 0:
+                    return 1.0
+                if size1 == 0 or size2 == 0:
+                    return 0.0
+                max_known = max(size1, size2)
+                min_known = min(size1, size2)
+                length_upper_bound = (2.0 * min_known) / (size1 + size2)
+                threshold = float(getattr(self.config, "threshold", 0.0))
+                if max_known > max_bytes and length_upper_bound < threshold:
+                    return 0.0
+
+            bytes1 = self._read_bounded_content(file1, max_bytes)
+            bytes2 = self._read_bounded_content(file2, max_bytes)
+            if bytes1 is None or bytes2 is None:
+                return 0.0
+
+            content1 = bytes1.decode('utf-8', errors='ignore')
+            content2 = bytes2.decode('utf-8', errors='ignore')
+            if not content1 and not content2:
+                return 1.0 if (size1 or 0) == 0 and (size2 or 0) == 0 else 0.0
+            if not content1 or not content2:
+                return 0.0
+
+            if max(len(content1), len(content2)) <= self._MAX_DIFFLIB_CHARS:
+                similarity = difflib.SequenceMatcher(None, content1, content2).ratio()
+            else:
+                lines1 = content1.splitlines()
+                lines2 = content2.splitlines()
+                if max(len(lines1), len(lines2)) > 1:
+                    similarity = difflib.SequenceMatcher(
+                        None,
+                        lines1[:self._MAX_DIFFLIB_LINES],
+                        lines2[:self._MAX_DIFFLIB_LINES],
+                    ).ratio()
+                else:
+                    similarity = difflib.SequenceMatcher(
+                        None,
+                        content1[:self._MAX_DIFFLIB_CHARS],
+                        content2[:self._MAX_DIFFLIB_CHARS],
+                    ).ratio()
+
+            if size1 is not None and size2 is not None and max(size1, size2) > max_bytes:
+                similarity *= (2.0 * min(size1, size2)) / (size1 + size2)
+
+            return float(similarity)
 
         except Exception as e:
             logger.debug(f"Error calculating text similarity: {e}")
             return 0.0
 
     def _binary_content_similarity(self, file1: dict, file2: dict) -> float:
-        """Calculate similarity for binary files using byte comparison."""
+        """Calculate bounded similarity for binary files using vectorized byte comparison."""
         try:
-            content1 = file1.get_content() or b""
-            content2 = file2.get_content() or b""
+            max_compare = self._MAX_BINARY_COMPARE_BYTES
+            size1 = self._get_file_size(file1)
+            size2 = self._get_file_size(file2)
 
-            # Simple byte-by-byte comparison
-            if len(content1) != len(content2):
-                # For different sizes, calculate overlap
-                min_len = min(len(content1), len(content2))
-                max_len = max(len(content1), len(content2))
-
-                if max_len == 0:
+            if size1 is not None and size2 is not None:
+                if size1 == 0 and size2 == 0:
                     return 1.0
+                if size1 == 0 or size2 == 0:
+                    return 0.0
+                max_known = max(size1, size2)
+                min_known = min(size1, size2)
+                size_ratio = min_known / max_known
+                threshold = float(getattr(self.config, "threshold", 0.0))
+                if max_known > max_compare and size_ratio < threshold:
+                    return 0.0
 
-                # Compare only the overlapping part
-                matches = sum(1 for i in range(min_len) if content1[i] == content2[i])
-                similarity = matches / max_len
-            else:
-                # Same size - direct comparison
-                matches = sum(1 for a, b in zip(content1, content2) if a == b)
-                similarity = matches / len(content1) if content1 else 1.0
+            content1 = self._read_bounded_content(file1, max_compare)
+            content2 = self._read_bounded_content(file2, max_compare)
+            if content1 is None or content2 is None:
+                return 0.0
+            if not content1 and not content2:
+                return 1.0 if (size1 or 0) == 0 and (size2 or 0) == 0 else 0.0
+            if not content1 or not content2:
+                return 0.0
 
-            return similarity
+            common_sample = min(len(content1), len(content2))
+            arr1 = np.frombuffer(content1, dtype=np.uint8, count=common_sample)
+            arr2 = np.frombuffer(content2, dtype=np.uint8, count=common_sample)
+            matches = int(np.count_nonzero(arr1 == arr2))
+
+            if size1 is not None and size2 is not None and max(size1, size2) > max_compare:
+                sample_ratio = matches / common_sample
+                return float(sample_ratio * (min(size1, size2) / max(size1, size2)))
+
+            max_len = max(len(content1), len(content2), size1 or 0, size2 or 0)
+            if max_len == 0:
+                return 1.0
+            return float(matches / max_len)
 
         except Exception as e:
             logger.debug(f"Error calculating binary similarity: {e}")
