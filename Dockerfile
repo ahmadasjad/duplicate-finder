@@ -12,17 +12,18 @@ WORKDIR /app
 # Copy project files
 COPY . /app
 
-# Install minimal system dependencies needed to fetch rclone and provide FUSE support.
-# Use noninteractive frontend and install curl to satisfy the rclone installer; clean apt caches
-# promptly to minimize build disk usage.
+# Optional FUSE/rclone installation for Google Drive mount mode (enabled in image so UI opt-in works)
+ARG INSTALL_GDRIVE_MOUNT=true
 RUN export DEBIAN_FRONTEND=noninteractive && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends fuse3 wget curl ca-certificates unzip && \
-    (grep -qxF "user_allow_other" /etc/fuse.conf 2>/dev/null || echo "user_allow_other" >> /etc/fuse.conf) && \
-    (bash -o pipefail -c 'wget -qO- https://rclone.org/install.sh | bash' || apt-get install -y --no-install-recommends rclone) && \
-    rclone --version && \
-    pip install --no-cache-dir -r requirements.txt && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+    if [ "${INSTALL_GDRIVE_MOUNT}" = "true" ]; then \
+        apt-get update && \
+        apt-get install -y --no-install-recommends fuse3 wget curl ca-certificates unzip && \
+        (grep -qxF "user_allow_other" /etc/fuse.conf 2>/dev/null || echo "user_allow_other" >> /etc/fuse.conf) && \
+        (bash -o pipefail -c 'wget -qO- https://rclone.org/install.sh | bash' || apt-get install -y --no-install-recommends rclone) && \
+        rclone --version && \
+        apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*; \
+    fi && \
+    pip install --no-cache-dir -r requirements.txt
 
 # Create mount directory for Google Drive
 RUN mkdir -p /mnt/gdrive && chown -R 1000:1000 /mnt/gdrive

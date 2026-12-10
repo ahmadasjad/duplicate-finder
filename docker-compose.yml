@@ -19,7 +19,7 @@ services:
     environment:
       - STREAMLIT_SERVER_PORT=8501
       - PYTHONPATH=/app
-      - GDRIVE_MOUNT_ENABLED=true
+      - GDRIVE_MOUNT_ENABLED=false
       - GDRIVE_MOUNT_PATH=/mnt/gdrive
       - GDRIVE_RCLONE_REMOTE=gdrive
       - GDRIVE_VFS_CACHE_MODE=writes
