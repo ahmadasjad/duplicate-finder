@@ -1,8 +1,8 @@
 """UI components and logic."""
 
+import hashlib
 import logging
 import math
-import time
 import pandas as pd
 
 from typing import Any, Optional
@@ -330,25 +330,66 @@ class DuplicateFinderUI:
                 storage_provider.preview_file(file)
 
             with col3:
-                self.render_file_details(file, human_size, storage_provider)
+                self.render_file_details(file, human_size, storage_provider, file_idx=file_idx)
 
             if file_idx < total_files:
                 st.divider()
 
         return selected
 
-    def render_file_details(self, file, human_size, storage_provider):
+    @staticmethod
+    def _get_file_identity(file) -> str:
+        """Return a stable identifier for a file across storage providers."""
+        if hasattr(file, "get_id"):
+            file_id = file.get_id()
+            if file_id:
+                return str(file_id)
+        return str(file.get("id") or file.get("path") or "")
+
+    def _remove_file_from_duplicates(self, file) -> None:
+        """Remove a deleted or shortcut-replaced file from session_state.duplicates."""
+        duplicates = getattr(st.session_state, "duplicates", None)
+        if not duplicates:
+            return
+
+        target_identity = self._get_file_identity(file)
+        group_idx = file.get("group_id")
+        keys = list(duplicates.keys())
+        candidate_keys = []
+        if isinstance(group_idx, int) and 0 <= group_idx < len(keys):
+            candidate_keys.append(keys[group_idx])
+        candidate_keys.extend(k for k in keys if k not in candidate_keys)
+
+        for key in candidate_keys:
+            group_files = duplicates.get(key, [])
+            remaining = [f for f in group_files if self._get_file_identity(f) != target_identity]
+            if len(remaining) != len(group_files):
+                if len(remaining) <= 1:
+                    del duplicates[key]
+                else:
+                    duplicates[key] = remaining
+                break
+
+        st.session_state.duplicates = duplicates
+        per_page = max(1, getattr(st.session_state, "per_page", 5))
+        total_pages = max(1, (len(duplicates) + per_page - 1) // per_page)
+        if getattr(st.session_state, "page", 0) >= total_pages:
+            st.session_state.page = total_pages - 1
+
+    def render_file_details(self, file, human_size, storage_provider, file_idx=None):
         """Render the details of a single file."""
         full_path = storage_provider.get_file_path(file)
 
-        # Generate guaranteed unique key for each shortcut button
+        # Generate a deterministic unique key for each shortcut button across reruns
+        stable_id = self._get_file_identity(file)
+        path_hash = hashlib.sha1(full_path.encode("utf-8", errors="replace")).hexdigest()[:8]
         unique_parts = [
-            str(file.get('id', '')),
+            stable_id,
             str(file.get('group_id', '')),
-            str(hash(full_path))[:8],  # Add truncated path hash
-            str(time.time_ns())  # Add nanosecond timestamp for guaranteed uniqueness
+            str(file_idx) if file_idx is not None else '',
+            path_hash,
         ]
-        file_id = '_'.join(filter(None, unique_parts))
+        file_id = '_'.join(part for part in unique_parts if part)
 
         logger.debug(f"Generated unique shortcut key: shortcut_{file_id}")
 
@@ -395,13 +436,36 @@ class DuplicateFinderUI:
     @st.dialog("Create Shortcut")
     def open_shortcut_modal(self, storage_provider, file):
         target_path = storage_provider.get_file_path(file)
+        target_identity = self._get_file_identity(file)
         group_files = self.get_files_by_group(file.get('group_id'))
-        cleaned_files = [f for f in group_files if f.get('id') != file.get('id')]
-        st.markdown(f"**{target_path}** will be deleted and a shortcut will be pointing to ")
-        source_file = st.selectbox("Select source file:", label_visibility='collapsed', options=cleaned_files, format_func=lambda f: storage_provider.get_file_path(f))
+        cleaned_files = [
+            f for f in group_files if self._get_file_identity(f) != target_identity
+        ]
+        if not cleaned_files:
+            st.error("No other files found in this group to point the shortcut to.")
+            return
 
-        if st.button("Create Shortcut", type="primary"):
+        st.markdown(f"**{target_path}** will be deleted and replaced with a shortcut pointing to:")
+        option_paths = [storage_provider.get_file_path(f) for f in cleaned_files]
+        selected_idx = st.selectbox(
+            "Select source file:",
+            label_visibility='collapsed',
+            options=list(range(len(cleaned_files))),
+            format_func=lambda idx: option_paths[idx],
+            key=f"shortcut_source_{file.get('group_id', '')}_{target_identity}",
+        )
+        source_file = (
+            cleaned_files[selected_idx]
+            if isinstance(selected_idx, int) and 0 <= selected_idx < len(cleaned_files)
+            else None
+        )
+
+        if st.button("Create Shortcut", type="primary", key=f"confirm_shortcut_{target_identity}"):
+            if not source_file:
+                st.error("Please select a file to keep.")
+                return
             if storage_provider.make_shortcut(source_file, file):
+                self._remove_file_from_duplicates(file)
                 st.success(f"Created shortcut for {file['name']}")
                 st.rerun()  # This closes the dialog
             else:
@@ -562,13 +626,14 @@ class DuplicateFinderUI:
 
     def get_files_by_group(self, group_id):
         """Get files by group ID."""
-        if 'duplicates' not in st.session_state or st.session_state.duplicates is None:
+        duplicates_map = getattr(st.session_state, 'duplicates', None)
+        if not duplicates_map:
             logger.warning("No duplicates found in session state.")
             return []
 
-        duplicates = list(st.session_state.duplicates.values())
-        if not duplicates:
-            logger.warning("No duplicate groups available.")
+        duplicates = list(duplicates_map.values())
+        if not duplicates or not isinstance(group_id, int) or not (0 <= group_id < len(duplicates)):
+            logger.warning("No duplicate group available for group_id=%s.", group_id)
             return []
 
         logger.debug(duplicates)

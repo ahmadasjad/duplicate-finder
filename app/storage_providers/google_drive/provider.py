@@ -735,23 +735,37 @@ class GoogleDriveProvider(BaseStorageProvider):
         return preview_success
 
     def make_shortcut(self, source_file: dict, target_file: dict) -> bool:
-        """Create a shortcut in Google Drive"""
+        """Create a shortcut in Google Drive replacing target_file with a link to source_file."""
         if not self.google_service.is_user_authenticated():
             logger.error("Google Drive not authenticated")
             return False
 
-        try:
-            source_id = source_file.get('id')
-            target_id = target_file.get('id')
+        file_service = self.google_service.get_file_service()
+        if not file_service:
+            logger.error("Google Drive file service is not initialized")
+            return False
 
-            if not source_id or not target_id:
+        created_shortcut_id = None
+        try:
+            source_id = (source_file or {}).get('id')
+            target_id = (target_file or {}).get('id')
+
+            if not source_id or not target_id or source_id == target_id:
                 logger.error("Invalid file IDs for shortcut creation")
                 return False
 
-            # Delete target file first
-            self.google_service.service.files().delete(fileId=target_id).execute()
+            parents = target_file.get('parents')
+            if not parents:
+                try:
+                    meta = file_service.get(
+                        fileId=target_id,
+                        fields='parents',
+                        supportsAllDrives=True,
+                    ).execute()
+                    parents = meta.get('parents', [])
+                except Exception:
+                    parents = []
 
-            # Create shortcut
             shortcut_metadata = {
                 'mimeType': 'application/vnd.google-apps.shortcut',
                 'shortcutDetails': {
@@ -759,20 +773,41 @@ class GoogleDriveProvider(BaseStorageProvider):
                 },
                 'name': target_file.get('name', 'Shortcut')
             }
-
-            # Get parent folder ID of target file
-            parents = target_file.get('parents', [])
             if parents:
-                shortcut_metadata['parents'] = parents
+                shortcut_metadata['parents'] = list(parents)
 
-            self.google_service.service.files().create(
+            # Create shortcut first so target_file is not lost if creation fails
+            created = file_service.create(
                 body=shortcut_metadata,
-                fields='id'
+                fields='id',
+                supportsAllDrives=True,
             ).execute()
+            created_shortcut_id = created.get('id') if isinstance(created, dict) else None
+
+            # Move target file to trash (consistent with _delete_single_file)
+            file_service.update(
+                fileId=target_id,
+                body={'trashed': True},
+                supportsAllDrives=True,
+            ).execute()
+
+            try:
+                self.google_service.drive_cache.delete_file_cache(target_id)
+            except Exception:
+                logger.debug("Failed to remove local cache for file %s", target_id, exc_info=True)
 
             return True
 
         except Exception as e:
+            if created_shortcut_id:
+                try:
+                    file_service.update(
+                        fileId=created_shortcut_id,
+                        body={'trashed': True},
+                        supportsAllDrives=True,
+                    ).execute()
+                except Exception:
+                    logger.debug("Failed to clean up shortcut %s after error", created_shortcut_id, exc_info=True)
             logger.error("Failed to create Google Drive shortcut: %s", str(e))
             return False
 
