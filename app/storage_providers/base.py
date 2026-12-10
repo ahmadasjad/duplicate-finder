@@ -254,8 +254,8 @@ class BaseFile(dict, ABC):
         pass
 
     @abstractmethod
-    def get_file_hash(self) -> str:
-        """Return MD5 hash or fallback identifier for this file."""
+    def get_file_hash(self) -> Optional[str]:
+        """Return MD5 hash for this file, or None if unavailable."""
         pass
 
     @abstractmethod

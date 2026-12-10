@@ -790,16 +790,10 @@ class GoogleDriveFile(BaseFile):
         ext = os.path.splitext(file_path)[1].lower()
         return ext
 
-    def get_file_hash(self) -> str:
-        """Return MD5 if available, otherwise a deterministic fallback like provider.group_by_hash."""
-        # Prefer explicit MD5 checksum provided by Drive metadata
+    def get_file_hash(self) -> Optional[str]:
+        """Return MD5 checksum if available, or None when Drive metadata lacks one."""
         md5 = self.get('md5Checksum') or self.get('md5_hash') or self.get('md5')
-        if md5:
-            return str(md5)
-        # Fallback: use name+size so grouping logic remains consistent with provider
-        name = self.get('name', '')
-        size = int(self.get('size', 0))
-        return f"fallback_{name}_{size}"
+        return str(md5) if md5 else None
 
     def get_name(self, with_extension: bool = True) -> str:
         """Return display name for the Drive file."""

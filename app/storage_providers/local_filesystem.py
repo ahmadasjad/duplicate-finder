@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 class LocalFile(BaseFile):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._md5_stamp: Optional[Tuple[int, int]] = None
+        self._md5_hash: Optional[str] = None
 
     def get_id(self) -> str:
         return self.get('path', '')
@@ -35,13 +37,25 @@ class LocalFile(BaseFile):
         return base_name
 
     def get_file_hash(self) -> Optional[str]:
-        """Compute MD5 hash of a file."""
+        """Compute MD5 hash of a file, caching by (size, mtime_ns)."""
+        file_path = self.get_path()
+        if not file_path:
+            return None
         try:
+            stat = os.stat(file_path)
+            stamp = (stat.st_size, stat.st_mtime_ns)
+            cached_hash = getattr(self, "_md5_hash", None)
+            if cached_hash and getattr(self, "_md5_stamp", None) == stamp:
+                return cached_hash
+
             hash_obj = hashlib.md5()
-            with open(self.get_path(), 'rb') as f:
-                for chunk in iter(lambda: f.read(4096), b""):
+            with open(file_path, 'rb') as f:
+                for chunk in iter(lambda: f.read(65536), b""):
                     hash_obj.update(chunk)
-            return hash_obj.hexdigest()
+            digest = hash_obj.hexdigest()
+            self._md5_stamp = stamp
+            self._md5_hash = digest
+            return digest
         except (OSError, IOError):
             return None
 
@@ -185,9 +199,16 @@ class LocalFileSystemProvider(BaseStorageProvider):
         file_dict: dict[str, list[dict]] = {}
         total_files = len(all_files)
 
+        use_file_cache = (
+            type(self).get_file_hash is LocalFileSystemProvider.get_file_hash
+            and "get_file_hash" not in self.__dict__
+        )
         for index, file_info in enumerate(all_files):
-            file_path = file_info['path']
-            file_hash = self.get_file_hash(file_path)
+            if use_file_cache and isinstance(file_info, LocalFile):
+                file_hash = file_info.get_file_hash()
+            else:
+                file_path = file_info['path']
+                file_hash = self.get_file_hash(file_path)
             if file_hash:
                 file_dict.setdefault(file_hash, []).append(file_info)
 

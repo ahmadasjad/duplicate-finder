@@ -90,6 +90,7 @@ class SimilarityDetector:
 
         # Performance optimization: Cache feature vectors and per-file decoded/content artifacts
         self._feature_cache = {}
+        self._file_hash_cache: Optional[Dict[str, Optional[str]]] = None
         self._perceptual_hash_cache: Dict[str, Optional[int]] = {}
         self._structural_image_cache: "OrderedDict[str, Optional[np.ndarray]]" = OrderedDict()
         self._structural_cache_max_entries = 128
@@ -126,16 +127,20 @@ class SimilarityDetector:
             logger.info("Exact duplicate detection completed in %.2f seconds", elapsed)
             return result
 
-        # Clear feature cache for new detection run
+        # Clear per-run caches for new detection run
         self._feature_cache.clear()
+        self._file_hash_cache = {}
 
-        # Use optimized algorithm for large file sets
-        if len(files) > self._optimization_threshold:
-            logger.info("Using optimized similarity detection for %d files", len(files))
-            result = self._find_similar_files_optimized(files, update_progress=update_progress)
-        else:
-            logger.info("Using standard similarity detection for %d files", len(files))
-            result = self._find_similar_files_standard(files, update_progress=update_progress)
+        try:
+            # Use optimized algorithm for large file sets
+            if len(files) > self._optimization_threshold:
+                logger.info("Using optimized similarity detection for %d files", len(files))
+                result = self._find_similar_files_optimized(files, update_progress=update_progress)
+            else:
+                logger.info("Using standard similarity detection for %d files", len(files))
+                result = self._find_similar_files_standard(files, update_progress=update_progress)
+        finally:
+            self._file_hash_cache = None
 
         elapsed = time.time() - start_time
         total_groups = len(result)
@@ -213,6 +218,18 @@ class SimilarityDetector:
         else:
             bucket.add(high)
 
+    def _get_cached_file_hash(self, file_obj) -> Optional[str]:
+        """Return file hash, caching once per file during a similarity scan."""
+        file_id = file_obj.get_id() if hasattr(file_obj, "get_id") else None
+        cache = getattr(self, "_file_hash_cache", None)
+        if cache is not None and file_id is not None and file_id in cache:
+            return cache[file_id]
+
+        file_hash = file_obj.get_file_hash() if hasattr(file_obj, "get_file_hash") else None
+        if cache is not None and file_id is not None:
+            cache[file_id] = file_hash
+        return file_hash
+
     def _add_exact_hash_candidates(
         self,
         files: List[dict],
@@ -221,7 +238,7 @@ class SimilarityDetector:
         """Generate candidate pairs sharing an identical file hash in O(n)."""
         by_hash: Dict[str, List[int]] = {}
         for idx, file_obj in enumerate(files):
-            file_hash = file_obj.get_file_hash()
+            file_hash = self._get_cached_file_hash(file_obj)
             if file_hash:
                 by_hash.setdefault(str(file_hash), []).append(idx)
 
@@ -232,18 +249,137 @@ class SimilarityDetector:
                 for idx2 in indices[pos + 1:]:
                     self._add_candidate_pair(candidates, idx1, idx2)
 
+    def _add_perceptual_image_candidates(
+        self,
+        files: List[dict],
+        image_indices: List[int],
+        candidates: Dict[int, Set[int]],
+        threshold: float,
+    ) -> None:
+        """Generate perceptual-hash candidate pairs without brittle top-row bit cliffs."""
+        hashed: List[Tuple[int, int]] = []
+        for idx in image_indices:
+            phash = self._calculate_perceptual_hash(files[idx])
+            if phash is not None:
+                hashed.append((idx, phash))
+
+        if len(hashed) < 2:
+            return
+
+        max_bits = int((1.0 - threshold) * 64 + 1e-9)
+        if max_bits <= 15:
+            # Pigeonhole Principle: any pair differing in <= 15 of 64 bits
+            # must share at least one of 16 disjoint 4-bit bands.
+            band_buckets: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+            for idx, phash in hashed:
+                for band_idx in range(16):
+                    nibble = (phash >> (band_idx * 4)) & 0xF
+                    band_buckets.setdefault((band_idx, nibble), []).append((idx, phash))
+
+            seen_pairs: Set[Tuple[int, int]] = set()
+            for bucket in band_buckets.values():
+                if len(bucket) < 2:
+                    continue
+                for pos, (idx1, hash1) in enumerate(bucket):
+                    for idx2, hash2 in bucket[pos + 1:]:
+                        pair = (idx1, idx2) if idx1 < idx2 else (idx2, idx1)
+                        if pair in seen_pairs:
+                            continue
+                        seen_pairs.add(pair)
+                        if (1.0 - self._bit_count(hash1 ^ hash2) / 64.0) >= threshold:
+                            self._add_candidate_pair(candidates, idx1, idx2)
+        else:
+            # Permissive threshold (< 0.765): compare precomputed integer hashes cleanly in O(k^2) ints.
+            for pos, (idx1, hash1) in enumerate(hashed):
+                for idx2, hash2 in hashed[pos + 1:]:
+                    if (1.0 - self._bit_count(hash1 ^ hash2) / 64.0) >= threshold:
+                        self._add_candidate_pair(candidates, idx1, idx2)
+
+    def _add_structural_image_candidates(
+        self,
+        files: List[dict],
+        image_indices: List[int],
+        candidates: Dict[int, Set[int]],
+        threshold: float,
+    ) -> None:
+        """Generate structural-image candidates using 16x16 normalized signatures."""
+        sig_indices: List[int] = []
+        sig_vectors: List[np.ndarray] = []
+        constant_entries: List[Tuple[int, float]] = []
+        fallback_indices: List[int] = []
+
+        for idx in image_indices:
+            try:
+                img = self._get_bounded_image(files[idx])
+            except Exception:
+                continue
+            if img is None or getattr(img, "ndim", 0) < 2 or img.shape[0] <= 0 or img.shape[1] <= 0:
+                continue
+
+            try:
+                img_arr = np.asarray(img, dtype=np.float32)
+                img_std = float(np.std(img_arr))
+                if img_std == 0.0:
+                    constant_entries.append((idx, float(np.mean(img_arr))))
+                    continue
+
+                small = cv2.resize(img, (16, 16), interpolation=cv2.INTER_AREA)
+                if getattr(small, "shape", ())[:2] != (16, 16):
+                    fallback_indices.append(idx)
+                    continue
+
+                small_flat = np.asarray(small, dtype=np.float32).reshape(-1)
+                centered = small_flat - float(np.mean(small_flat))
+                norm = float(np.linalg.norm(centered))
+                if norm <= 1e-6:
+                    # High-frequency texture averaged out in 16x16; keep recall via fallback.
+                    fallback_indices.append(idx)
+                    continue
+
+                sig_indices.append(idx)
+                sig_vectors.append(centered / norm)
+            except Exception:
+                fallback_indices.append(idx)
+
+        for pos, (idx1, val1) in enumerate(constant_entries):
+            for idx2, val2 in constant_entries[pos + 1:]:
+                if abs(val1 - val2) <= 1e-3:
+                    self._add_candidate_pair(candidates, idx1, idx2)
+
+        if len(sig_vectors) >= 2:
+            coarse_floor = min(threshold, max(0.25, threshold - 0.35)) if threshold > 0.0 else 0.0
+            mat = np.vstack(sig_vectors)
+            chunk_size = 256
+            total_sigs = len(sig_indices)
+            for start in range(0, total_sigs, chunk_size):
+                end = min(start + chunk_size, total_sigs)
+                scores = mat[start:end] @ mat.T
+                for row_offset in range(end - start):
+                    i_pos = start + row_offset
+                    idx1 = sig_indices[i_pos]
+                    matching_cols = np.flatnonzero(scores[row_offset, i_pos + 1:] >= coarse_floor) + (i_pos + 1)
+                    for j_pos in matching_cols:
+                        self._add_candidate_pair(candidates, idx1, sig_indices[int(j_pos)])
+
+        if fallback_indices:
+            textured_indices = sig_indices + fallback_indices
+            for idx1 in fallback_indices:
+                for idx2 in textured_indices:
+                    self._add_candidate_pair(candidates, idx1, idx2)
+
     def _add_image_candidates(
         self,
         files: List[dict],
         candidates: Dict[int, Set[int]],
         active_methods: Set[SimilarityMethod],
     ) -> None:
-        """Generate image candidate pairs without brittle top-row bit cliffs."""
+        """Generate image candidate pairs independently for enabled perceptual/structural methods."""
         image_indices = [idx for idx, f in enumerate(files) if f.is_image_file()]
         if len(image_indices) < 2:
             return
 
         threshold = max(0.0, min(1.0, float(self.config.threshold)))
+        perceptual_enabled = SimilarityMethod.HASH_PERCEPTUAL in active_methods
         structural_enabled = SimilarityMethod.IMAGE_STRUCTURAL in active_methods
 
         # For moderate image counts inside a large mixed directory, compare all image pairs.
@@ -255,50 +391,11 @@ class SimilarityDetector:
                     self._add_candidate_pair(candidates, idx1, idx2)
             return
 
-        hashed: List[Tuple[int, int]] = []
-        unhashed: List[int] = []
-        for idx in image_indices:
-            phash = self._calculate_perceptual_hash(files[idx])
-            if phash is not None:
-                hashed.append((idx, phash))
-            else:
-                unhashed.append(idx)
+        if perceptual_enabled:
+            self._add_perceptual_image_candidates(files, image_indices, candidates, threshold)
 
-        max_bits = int((1.0 - threshold) * 64 + 1e-9)
-
-        if len(hashed) >= 2:
-            if max_bits <= 15:
-                # Pigeonhole Principle: any pair differing in <= 15 of 64 bits
-                # must share at least one of 16 disjoint 4-bit bands.
-                band_buckets: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
-                for idx, phash in hashed:
-                    for band_idx in range(16):
-                        nibble = (phash >> (band_idx * 4)) & 0xF
-                        band_buckets.setdefault((band_idx, nibble), []).append((idx, phash))
-
-                seen_pairs: Set[Tuple[int, int]] = set()
-                for bucket in band_buckets.values():
-                    if len(bucket) < 2:
-                        continue
-                    for pos, (idx1, hash1) in enumerate(bucket):
-                        for idx2, hash2 in bucket[pos + 1:]:
-                            pair = (idx1, idx2) if idx1 < idx2 else (idx2, idx1)
-                            if pair in seen_pairs:
-                                continue
-                            seen_pairs.add(pair)
-                            if structural_enabled or (1.0 - self._bit_count(hash1 ^ hash2) / 64.0) >= threshold:
-                                self._add_candidate_pair(candidates, idx1, idx2)
-            else:
-                # Permissive threshold (< 0.765): compare precomputed integer hashes cleanly in O(k^2) ints.
-                for pos, (idx1, hash1) in enumerate(hashed):
-                    for idx2, hash2 in hashed[pos + 1:]:
-                        if structural_enabled or (1.0 - self._bit_count(hash1 ^ hash2) / 64.0) >= threshold:
-                            self._add_candidate_pair(candidates, idx1, idx2)
-
-        if structural_enabled and unhashed:
-            for idx1 in unhashed:
-                for idx2 in image_indices:
-                    self._add_candidate_pair(candidates, idx1, idx2)
+        if structural_enabled:
+            self._add_structural_image_candidates(files, image_indices, candidates, threshold)
 
     def _add_size_window_candidates(
         self,
@@ -636,9 +733,9 @@ class SimilarityDetector:
 
     def _files_have_same_hash(self, file1: dict, file2: dict) -> bool:
         """Check if two files have the same MD5 hash."""
-        hash1 = file1.get_file_hash()
-        hash2 = file2.get_file_hash()
-        return hash1 and hash2 and hash1 == hash2
+        hash1 = self._get_cached_file_hash(file1)
+        hash2 = self._get_cached_file_hash(file2)
+        return bool(hash1 and hash2 and hash1 == hash2)
 
     def _perceptual_hash_similarity(self, file1: dict, file2: dict) -> float:
         """Calculate similarity using perceptual hashing for images."""
