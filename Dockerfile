@@ -18,12 +18,10 @@ COPY . /app
 RUN export DEBIAN_FRONTEND=noninteractive && \
     apt-get update && \
     apt-get install -y --no-install-recommends fuse3 wget curl ca-certificates unzip && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* && \
-    # Install rclone via official install script (streamed); keep logs quiet
-    wget -qO- https://rclone.org/install.sh | bash && \
-    # Install Python requirements
+    (grep -qxF "user_allow_other" /etc/fuse.conf 2>/dev/null || echo "user_allow_other" >> /etc/fuse.conf) && \
+    (bash -o pipefail -c 'wget -qO- https://rclone.org/install.sh | bash' || apt-get install -y --no-install-recommends rclone) && \
+    rclone --version && \
     pip install --no-cache-dir -r requirements.txt && \
-    # Final cleanup
     apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # Create mount directory for Google Drive

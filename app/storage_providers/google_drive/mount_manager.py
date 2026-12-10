@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import time
 import shlex
+import shutil
 import signal
 import logging
 import subprocess
@@ -39,6 +40,40 @@ READ_ONLY = os.getenv("GDRIVE_MOUNT_READONLY", "false").lower() in ("1", "true",
 RCLONE_LOG = os.getenv("RCLONE_MOUNT_LOG", "/var/log/rclone-mount.log")
 PID_FILE = os.getenv("RCLONE_PID_FILE", "/tmp/rclone_gdrive.pid")
 RCLONE_BIN = os.getenv("RCLONE_BIN", "rclone")
+_LAST_MOUNT_ERROR: Optional[str] = None
+
+
+def get_last_mount_error() -> Optional[str]:
+    """Return the most recent mount failure message, if any."""
+    return _LAST_MOUNT_ERROR
+
+
+def _resolve_log_path() -> str:
+    """Return a writable log path for rclone mount output."""
+    candidates = [RCLONE_LOG, "/tmp/rclone-mount.log"]
+    for path in candidates:
+        try:
+            log_dir = os.path.dirname(path)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            with open(path, "a", encoding="utf-8"):
+                pass
+            return path
+        except OSError:
+            continue
+    return RCLONE_LOG
+
+
+def _read_recent_rclone_log(log_path: str, max_lines: int = 8) -> str:
+    """Return the last few non-empty lines from the rclone mount log."""
+    try:
+        if not os.path.exists(log_path):
+            return ""
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [line.strip() for line in f.readlines() if line.strip()]
+        return "\n".join(lines[-max_lines:])
+    except Exception:
+        return ""
 
 
 def _pid_write(pid: int) -> None:
@@ -94,7 +129,30 @@ def is_mounted(path: str = MOUNT_PATH) -> bool:
         return False
 
 
-def _build_rclone_command(remote: str = RCLONE_REMOTE, mount_path: str = MOUNT_PATH) -> list[str]:
+def _resolve_rclone_bin() -> str:
+    """Resolve the rclone executable, checking standard system paths if needed."""
+    found = shutil.which(RCLONE_BIN)
+    if found:
+        return found
+    if RCLONE_BIN == "rclone":
+        for candidate in (
+            "/usr/bin/rclone",
+            "/usr/local/bin/rclone",
+            os.path.expanduser("~/.local/bin/rclone"),
+            "/snap/bin/rclone",
+        ):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return RCLONE_BIN
+
+
+def _build_rclone_command(
+    remote: str = RCLONE_REMOTE,
+    mount_path: str = MOUNT_PATH,
+    *,
+    allow_other: bool = ALLOW_OTHER,
+    log_path: str = RCLONE_LOG,
+) -> list[str]:
     """Construct the rclone mount command as a list for subprocess."""
     # Allow specifying explicit rclone config file via env var RCLONE_CONFIG_FILE
     rclone_config = os.getenv("RCLONE_CONFIG_FILE", os.path.expanduser("~/.config/rclone/rclone.conf"))
@@ -105,20 +163,38 @@ def _build_rclone_command(remote: str = RCLONE_REMOTE, mount_path: str = MOUNT_P
         "--vfs-read-chunk-size", VFS_READ_CHUNK_SIZE,
         "--dir-cache-time", DIR_CACHE_TIME,
         "--poll-interval", POLL_INTERVAL,
-        "--log-file", RCLONE_LOG,
+        "--log-file", log_path,
         "--log-level", "INFO",
     ]
-    if ALLOW_OTHER:
+    if allow_other:
         flags += ["--allow-other"]
     if READ_ONLY:
         flags += ["--read-only"]
 
     # If a config file exists, pass it explicitly to rclone to avoid relying on default locations
-    cmd = [RCLONE_BIN]
+    cmd = [_resolve_rclone_bin()]
     if rclone_config and os.path.exists(rclone_config):
         cmd += ["--config", rclone_config]
     cmd += ["mount", f"{remote}:", mount_path] + flags
     return cmd
+
+
+def _cleanup_stale_mount(mount_path: str) -> None:
+    """Best-effort cleanup if mount_path is left in a broken FUSE state (e.g. ENOTCONN)."""
+    try:
+        if os.path.exists(mount_path):
+            os.listdir(mount_path)
+    except OSError:
+        for tool in ("fusermount3", "fusermount"):
+            try:
+                subprocess.run(
+                    [tool, "-uz", mount_path],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                continue
 
 
 def mount_google_drive(timeout: int = 30) -> bool:
@@ -127,9 +203,12 @@ def mount_google_drive(timeout: int = 30) -> bool:
 
     Returns True if mounted successfully, False otherwise.
     """
+    global _LAST_MOUNT_ERROR
+    _LAST_MOUNT_ERROR = None
     logger.info("Attempting to mount Google Drive remote '%s' at '%s'", RCLONE_REMOTE, MOUNT_PATH)
 
     if not is_authenticated():
+        _LAST_MOUNT_ERROR = "Google Drive authentication token is missing. Please sign in first."
         logger.error("Mount prevented: Google Drive authentication required (missing token).")
         return False
 
@@ -140,6 +219,10 @@ def mount_google_drive(timeout: int = 30) -> bool:
             with open(TOKEN_FILE, "r", encoding="utf-8") as tf:
                 token_obj = json.load(tf)
             if token_obj and not token_obj.get("refresh_token"):
+                _LAST_MOUNT_ERROR = (
+                    "Saved token.json does not contain a refresh_token. "
+                    "Click 'Change Account' and complete the Google sign-in flow again."
+                )
                 logger.error(
                     "Mount prevented: token.json does not contain a refresh_token. "
                     "Re-authenticate via the web flow in the app to obtain a refresh token "
@@ -172,40 +255,74 @@ def mount_google_drive(timeout: int = 30) -> bool:
         logger.info("Mount point already mounted: %s", MOUNT_PATH)
         return True
 
+    _cleanup_stale_mount(MOUNT_PATH)
+
     # Ensure mount path exists
     try:
         os.makedirs(MOUNT_PATH, exist_ok=True)
     except Exception as exc:
+        _LAST_MOUNT_ERROR = f"Failed to create mount directory {MOUNT_PATH}: {exc}"
         logger.error("Failed to create mount path %s: %s", MOUNT_PATH, exc)
         return False
 
-    cmd = _build_rclone_command()
-    logger.debug("rclone command: %s", " ".join(shlex.quote(p) for p in cmd))
+    log_path = _resolve_log_path()
+    allow_other_attempts = [True, False] if ALLOW_OTHER else [False]
 
-    try:
-        # Start rclone as background process and capture stderr to log file for diagnostics
-        with open(RCLONE_LOG, "a+") as logf:
-            proc = subprocess.Popen(cmd, stdout=logf, stderr=logf, start_new_session=True)
-        _pid_write(proc.pid)
-        logger.info("Started rclone process with pid %s", proc.pid)
+    for idx, use_allow_other in enumerate(allow_other_attempts):
+        cmd = _build_rclone_command(allow_other=use_allow_other, log_path=log_path)
+        logger.debug("rclone command: %s", " ".join(shlex.quote(p) for p in cmd))
 
-        # Wait briefly for mount to appear
-        start = time.time()
-        while time.time() - start < timeout:
-            if is_mounted(MOUNT_PATH):
-                logger.info("Mount successful: %s", MOUNT_PATH)
-                return True
-            time.sleep(0.5)
+        try:
+            with open(log_path, "a+", encoding="utf-8") as logf:
+                proc = subprocess.Popen(cmd, stdout=logf, stderr=logf, start_new_session=True)
+            _pid_write(proc.pid)
+            logger.info("Started rclone process with pid %s", proc.pid)
 
-        logger.warning("Mount did not appear within timeout (%ds). Check %s for logs.", timeout, RCLONE_LOG)
-        return False
+            start = time.time()
+            exited_early = False
+            while time.time() - start < timeout:
+                if is_mounted(MOUNT_PATH):
+                    logger.info("Mount successful: %s", MOUNT_PATH)
+                    return True
+                if proc.poll() is not None:
+                    exited_early = True
+                    break
+                time.sleep(0.5)
 
-    except FileNotFoundError:
-        logger.error("rclone binary not found. Make sure rclone is installed and available in PATH.")
-        return False
-    except Exception as exc:
-        logger.exception("Failed to start rclone mount: %s", exc)
-        return False
+            if exited_early:
+                _pid_clear()
+                recent_log = _read_recent_rclone_log(log_path)
+                lower_log = recent_log.lower()
+                can_retry_without_allow_other = (
+                    use_allow_other
+                    and idx + 1 < len(allow_other_attempts)
+                    and ("allow_other" in lower_log or "fuse.conf" in lower_log)
+                )
+                if can_retry_without_allow_other:
+                    logger.warning("rclone mount failed with --allow-other; retrying without --allow-other")
+                    continue
+                _LAST_MOUNT_ERROR = recent_log or f"rclone exited with status {proc.returncode}"
+                logger.error("rclone exited early (code=%s): %s", proc.returncode, _LAST_MOUNT_ERROR)
+                return False
+
+            recent_log = _read_recent_rclone_log(log_path)
+            _LAST_MOUNT_ERROR = recent_log or f"Mount did not appear within {timeout}s (see {log_path})"
+            logger.warning("Mount did not appear within timeout (%ds). Check %s for logs.", timeout, log_path)
+            return False
+
+        except FileNotFoundError:
+            _LAST_MOUNT_ERROR = (
+                f"rclone binary '{RCLONE_BIN}' not found in PATH. "
+                "Rebuild the Docker image (`docker compose up -d --build`) or install rclone on the host."
+            )
+            logger.error("rclone binary not found. Make sure rclone is installed and available in PATH.")
+            return False
+        except Exception as exc:
+            _LAST_MOUNT_ERROR = str(exc)
+            logger.exception("Failed to start rclone mount: %s", exc)
+            return False
+
+    return False
 
 
 def unmount_google_drive(force: bool = False) -> bool:

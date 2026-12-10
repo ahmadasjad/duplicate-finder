@@ -113,7 +113,15 @@ class DuplicateFinderUI:
                                     st.session_state.gdrive_mounted = True
                                     st.rerun()
                                 else:
-                                    st.error("Failed to mount Google Drive. Check container logs (/var/log/rclone-mount.log).")
+                                    err_detail = (
+                                        gdrive_mount_manager.get_last_mount_error()
+                                        if hasattr(gdrive_mount_manager, "get_last_mount_error")
+                                        else None
+                                    )
+                                    if err_detail:
+                                        st.error(f"Failed to mount Google Drive: {err_detail}")
+                                    else:
+                                        st.error("Failed to mount Google Drive. Check container logs (/var/log/rclone-mount.log).")
                         else:
                             st.success(f"✅ Mounted at {mount_path}")
                             if st.button("📤 Unmount Google Drive"):

@@ -80,13 +80,47 @@ def _serialize_rclone_token(token: dict) -> str:
         normalized["access_token"] = access_value
     if token.get("refresh_token"):
         normalized["refresh_token"] = token.get("refresh_token")
-    if token.get("token_type"):
-        normalized["token_type"] = token.get("token_type")
+    if token.get("token_type") or access_value or token.get("refresh_token"):
+        normalized["token_type"] = token.get("token_type") or "Bearer"
     if token.get("expiry"):
         normalized["expiry"] = token.get("expiry")
     if not normalized and isinstance(token, dict):
         normalized = token
     return json.dumps(normalized, separators=(",", ":"))
+
+
+def _infer_rclone_scope(token: Optional[dict]) -> Optional[str]:
+    """Map Google OAuth scopes in token.json to an rclone Drive scope string."""
+    if not isinstance(token, dict):
+        return None
+    scopes = token.get("scopes") or []
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    if "https://www.googleapis.com/auth/drive" in scopes:
+        return "drive"
+    if "https://www.googleapis.com/auth/drive.readonly" in scopes:
+        return "drive.readonly"
+    return None
+
+
+def _upsert_section_key(section: str, key: str, value: str, *, anchor_keys: tuple[str, ...] = ()) -> str:
+    """Replace or insert `key = value` inside an INI section."""
+    import re
+
+    line = f"{key} = {value}\n"
+    if re.search(rf"(?m)^\s*{re.escape(key)}\s*=", section):
+        return re.sub(rf"(?m)^\s*{re.escape(key)}\s*=.*(?:\r?\n)?", line, section, count=1)
+
+    insert_offset = 0
+    for anchor in anchor_keys:
+        m_anchor = re.search(rf"(?m)^\s*{re.escape(anchor)}\s*=.*(?:\r?\n)?", section)
+        if m_anchor:
+            insert_offset = m_anchor.end()
+            break
+    prefix = section[:insert_offset]
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    return prefix + line + section[insert_offset:]
 
 
 def ensure_rclone_remote(remote_name: str = DEFAULT_REMOTE_NAME) -> bool:
@@ -99,65 +133,68 @@ def ensure_rclone_remote(remote_name: str = DEFAULT_REMOTE_NAME) -> bool:
         creds = _read_json(CREDENTIALS_FILE) if os.path.exists(CREDENTIALS_FILE) else None
         token = _read_json(TOKEN_FILE) if os.path.exists(TOKEN_FILE) else None
 
-        # If config exists and already contains the remote, attempt to update the token
-        if _remote_exists_in_config(RCLONE_CONF_PATH, remote_name):
-            logger.debug("rclone_config: remote '%s' already present in %s", remote_name, RCLONE_CONF_PATH)
-            # If we have a fresh token, attempt to inject/update the token line in the existing config
-            if token:
-                try:
-                    # Read existing config
-                    with open(RCLONE_CONF_PATH, "r", encoding="utf-8") as f:
-                        cfg = f.read()
-                    # Locate the remote section
-                    import re
-                    pattern = rf"(?m)^\[{re.escape(remote_name)}\]\s*$"
-                    m = re.search(pattern, cfg)
-                    if m:
-                        start = m.end()
-                        # Find next section header after start
-                        m2 = re.search(r"(?m)^\[.*\]\s*$", cfg[start:])
-                        end = start + m2.start() if m2 else len(cfg)
-                        section = cfg[start:end]
-                        try:
-                            token_blob = _serialize_rclone_token(token)
-                            token_line = f"token = {token_blob}\n"
-                        except Exception:
-                            logger.debug("rclone_config: failed to serialize token for remote '%s' during update", remote_name)
-                            return True
-                        # Replace existing token line if present
-                        if re.search(r"(?m)^\s*token\s*=", section):
-                            section_new = re.sub(r"(?m)^\s*token\s*=.*(?:\r?\n)?", token_line, section)
-                        else:
-                            # Insert token line after client_secret if present, else after type line
-                            m_client = re.search(r"(?m)^\s*client_secret\s*=.*(?:\r?\n)?", section)
-                            if m_client:
-                                insert_offset = m_client.end()
-                            else:
-                                m_type = re.search(r"(?m)^\s*type\s*=.*(?:\r?\n)?", section)
-                                insert_offset = m_type.end() if m_type else 0
-                            section_new = section[:insert_offset] + token_line + section[insert_offset:]
-                        # Rebuild config and write atomically
-                        new_cfg = cfg[:start] + section_new + cfg[end:]
-                        _write_config_atomic(RCLONE_CONF_PATH, new_cfg)
-                        logger.info("rclone_config: updated token for remote '%s' in %s", remote_name, RCLONE_CONF_PATH)
-                        return True
-                except Exception as exc:
-                    logger.error("rclone_config: failed to update token for existing remote '%s': %s", remote_name, exc)
-                    return True
-            # No token to update, nothing more to do
-            return True
-
-        if not creds and not token:
-            logger.debug("rclone_config: no credentials or token available to create config for '%s'", remote_name)
-            return False
-
-        # Extract client id/secret if available
+        # Extract client_id/client_secret from credentials.json, falling back to token.json
         client_id = None
         client_secret = None
         if creds:
             client_block = creds.get("installed") or creds.get("web") or {}
             client_id = client_block.get("client_id")
             client_secret = client_block.get("client_secret")
+        if token:
+            client_id = client_id or token.get("client_id")
+            client_secret = client_secret or token.get("client_secret")
+        scope = _infer_rclone_scope(token)
+
+        # If config exists and already contains the remote, update client/scope/token fields
+        if _remote_exists_in_config(RCLONE_CONF_PATH, remote_name):
+            logger.debug("rclone_config: remote '%s' already present in %s", remote_name, RCLONE_CONF_PATH)
+            if token or client_id or client_secret or scope:
+                try:
+                    with open(RCLONE_CONF_PATH, "r", encoding="utf-8") as f:
+                        cfg = f.read()
+                    import re
+
+                    pattern = rf"(?m)^\[{re.escape(remote_name)}\]\s*$"
+                    m = re.search(pattern, cfg)
+                    if m:
+                        start = m.end()
+                        m2 = re.search(r"(?m)^\[.*\]\s*$", cfg[start:])
+                        end = start + m2.start() if m2 else len(cfg)
+                        section_new = cfg[start:end]
+
+                        if client_id:
+                            section_new = _upsert_section_key(
+                                section_new, "client_id", client_id, anchor_keys=("type",)
+                            )
+                        if client_secret:
+                            section_new = _upsert_section_key(
+                                section_new, "client_secret", client_secret, anchor_keys=("client_id", "type")
+                            )
+                        if scope:
+                            section_new = _upsert_section_key(
+                                section_new, "scope", scope, anchor_keys=("client_secret", "client_id", "type")
+                            )
+                        if token:
+                            token_blob = _serialize_rclone_token(token)
+                            section_new = _upsert_section_key(
+                                section_new,
+                                "token",
+                                token_blob,
+                                anchor_keys=("scope", "client_secret", "client_id", "type"),
+                            )
+
+                        new_cfg = cfg[:start] + section_new + cfg[end:]
+                        _write_config_atomic(RCLONE_CONF_PATH, new_cfg)
+                        logger.info("rclone_config: updated remote '%s' in %s", remote_name, RCLONE_CONF_PATH)
+                        return True
+                except Exception as exc:
+                    logger.error("rclone_config: failed to update existing remote '%s': %s", remote_name, exc)
+                    return True
+            return True
+
+        if not creds and not token:
+            logger.debug("rclone_config: no credentials or token available to create config for '%s'", remote_name)
+            return False
 
         # Build INI section for rclone
         lines = []
@@ -167,6 +204,8 @@ def ensure_rclone_remote(remote_name: str = DEFAULT_REMOTE_NAME) -> bool:
             lines.append(f"client_id = {client_id}")
         if client_secret:
             lines.append(f"client_secret = {client_secret}")
+        if scope:
+            lines.append(f"scope = {scope}")
 
         if token:
             try:
