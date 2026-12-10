@@ -3,6 +3,7 @@ import logging
 import contextlib
 import concurrent.futures
 import threading
+import urllib.parse
 import requests
 import asyncio
 
@@ -59,6 +60,7 @@ class GoogleService():
         self._hit_lock = threading.Lock()
         self._built_with_credentials = False
         self._service_creator_tid = None
+        self._oauth_code_verifier: Optional[str] = None
 
     def _setup_credentials(self):
         """Setup Google Drive API credentials"""
@@ -122,17 +124,41 @@ class GoogleService():
             return thread_service, contextlib.nullcontext()
         return getattr(self, "service", None), self._get_service_lock()
 
+    @staticmethod
+    def _extract_auth_code(raw_code: str) -> str:
+        """Normalize a pasted OAuth authorization code or redirect URL."""
+        code = (raw_code or "").strip()
+        if code.startswith(("http://", "https://")):
+            parsed = urllib.parse.urlparse(code)
+            query_codes = urllib.parse.parse_qs(parsed.query).get("code")
+            if query_codes:
+                code = query_codes[0]
+        if "%" in code:
+            code = urllib.parse.unquote(code)
+        return code
+
     def generate_auth_url(self):
         """Generate authentication URL for user to visit"""
         try:
             if not os.path.exists(CREDENTIALS_FILE):
                 return None, "credentials.json file not found"
 
-            # Create flow
-            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
+            # Enable PKCE explicitly and persist code_verifier across Streamlit reruns
+            flow = InstalledAppFlow.from_client_secrets_file(
+                CREDENTIALS_FILE,
+                SCOPES,
+                autogenerate_code_verifier=True,
+            )
             flow.redirect_uri = 'urn:ietf:wg:oauth:2.0:oob'  # For manual copy-paste flow
 
             auth_url, _ = flow.authorization_url(prompt='consent')
+            code_verifier = getattr(flow, 'code_verifier', None)
+            self._oauth_code_verifier = code_verifier
+            try:
+                st.session_state.gdrive_code_verifier = code_verifier
+                st.session_state.gdrive_auth_url = auth_url
+            except Exception:
+                pass
             return auth_url, None
 
         except Exception as e:
@@ -141,21 +167,41 @@ class GoogleService():
     def exchange_code_for_token(self, auth_code):
         """Exchange authorization code for access token"""
         try:
-            # Create flow
-            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
+            normalized_code = self._extract_auth_code(auth_code)
+            code_verifier = getattr(self, "_oauth_code_verifier", None)
+            if code_verifier is None:
+                try:
+                    code_verifier = getattr(st.session_state, "gdrive_code_verifier", None)
+                except Exception:
+                    code_verifier = None
+
+            # Reuse the PKCE code_verifier generated with the authorization URL
+            flow = InstalledAppFlow.from_client_secrets_file(
+                CREDENTIALS_FILE,
+                SCOPES,
+                code_verifier=code_verifier,
+                autogenerate_code_verifier=False,
+            )
             flow.redirect_uri = 'urn:ietf:wg:oauth:2.0:oob'
 
             # Exchange code for token
-            flow.fetch_token(code=auth_code)
+            flow.fetch_token(code=normalized_code)
             creds = flow.credentials
 
             # Save token
             with open(TOKEN_FILE, 'w', encoding='utf-8') as token:
                 token.write(creds.to_json())
 
-            # Update instance
+            # Update instance and clear temporary OAuth flow state
             self.credentials = creds
-            st.session_state.gdrive_credentials = creds
+            self._oauth_code_verifier = None
+            try:
+                st.session_state.gdrive_credentials = creds
+                st.session_state.gdrive_code_verifier = None
+                st.session_state.gdrive_auth_url = None
+                st.session_state.is_authenticated = True
+            except Exception:
+                pass
 
             if self._build_service():
                 self.authenticated = True
@@ -164,6 +210,7 @@ class GoogleService():
 
         except Exception as e:
             error_message = str(e)
+            logger.error("Google Drive OAuth token exchange failed: %s", error_message)
 
             # Handle common OAuth errors with helpful messages
             if "access_denied" in error_message:
@@ -184,21 +231,26 @@ This error usually means your app is in testing mode and you need to add your em
 **Alternative:** You can also publish your OAuth consent screen to make it available to all users.
 """
             if "invalid_grant" in error_message:
-                return False, """
-⏰ **Invalid Grant - Code Expired**
-
-The authorization code has expired or was already used.
-
-**Fix:** Click the authorization link again to get a new code.
-"""
+                if "verifier" in error_message.lower():
+                    return False, (
+                        "🔑 **Invalid Grant - PKCE Code Verifier Mismatch**\n\n"
+                        "The authorization session changed before the code was exchanged.\n\n"
+                        f"**Details:** {error_message}\n\n"
+                        "**Fix:** Click **Generate New Link** (or **Back**) and authenticate with the new link."
+                    )
+                return False, (
+                    "⏰ **Invalid Grant - Code Expired or Rejected**\n\n"
+                    "The authorization code has expired, was already used, or did not match the current request.\n\n"
+                    f"**Details:** {error_message}\n\n"
+                    "**Fix:** Click **Generate New Link** (or **Back**) to get a new authorization code."
+                )
             if "invalid_request" in error_message:
-                return False, """
-📝 **Invalid Request - Code Format Issue**
-
-The authorization code format is incorrect.
-
-**Fix:** Make sure you copied the complete authorization code from Google.
-"""
+                return False, (
+                    "📝 **Invalid Request - Code Format Issue**\n\n"
+                    "The authorization code format is incorrect.\n\n"
+                    f"**Details:** {error_message}\n\n"
+                    "**Fix:** Make sure you copied the complete authorization code from Google."
+                )
 
             return False, f"Authentication error: {error_message}"
 

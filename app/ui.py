@@ -480,8 +480,8 @@ class DuplicateFinderUI:
         selected_provider = providers[selected_provider_name]
         st.session_state.selected_provider = selected_provider
 
-        # Move authentication check to session state to avoid multiple checks
-        if 'is_authenticated' not in st.session_state:
+        # Move authentication check to session state to avoid multiple checks once authenticated
+        if not getattr(st.session_state, 'is_authenticated', False):
             st.session_state.is_authenticated = selected_provider.authenticate()
 
         if not st.session_state.is_authenticated:

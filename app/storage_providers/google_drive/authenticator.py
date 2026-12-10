@@ -23,20 +23,34 @@ class GoogleAuthenticator:
     def __init__(self):
         self.google_service = GoogleService()
 
+    @staticmethod
+    def _reset_oauth_session():
+        """Clear cached OAuth URL and PKCE verifier from session state."""
+        st.session_state.gdrive_auth_url = None
+        st.session_state.gdrive_code_verifier = None
+
     def _perform_oauth_flow(self):
         """Perform OAuth flow directly in the application"""
         st.markdown("### 🔐 Google Drive Authentication")
 
-        # Generate auth URL
-        auth_url, error = self.google_service.generate_auth_url()
-        if error:
-            st.error(f"Failed to generate authentication URL: {error}")
-            return False
+        # Reuse the active auth URL/PKCE verifier across Streamlit reruns so
+        # submitting the form doesn't overwrite the verifier before token exchange.
+        auth_url = getattr(st.session_state, "gdrive_auth_url", None)
+        if not auth_url:
+            auth_url, error = self.google_service.generate_auth_url()
+            if error:
+                st.error(f"Failed to generate authentication URL: {error}")
+                return False
+            if auth_url:
+                st.session_state.gdrive_auth_url = auth_url
 
         if auth_url:
             # Step 1: Show authorization URL
             st.markdown("**Step 1:** Click the link below to authorize access:")
             st.markdown(f"🔗 **[Authorize Google Drive Access]({auth_url})**")
+            if st.button("🔄 Generate New Link", help="Generate a fresh authorization link and code verifier"):
+                self._reset_oauth_session()
+                st.rerun()
 
             # Important note about OAuth consent screen
             st.info("""
@@ -82,6 +96,7 @@ class GoogleAuthenticator:
                 col1, col2 = st.columns([1, 1])
                 with col1:
                     if st.button("🚀 Start Authentication", type="primary", help="Click to start the OAuth flow"):
+                        self._reset_oauth_session()
                         st.session_state.gdrive_auth_flow = True
                         st.rerun()
                 with col2:
@@ -108,6 +123,7 @@ class GoogleAuthenticator:
                     st.session_state.gdrive_auth_flow = False
                     st.rerun()
                 if st.button("⬅️ Back"):
+                    self._reset_oauth_session()
                     st.session_state.gdrive_auth_flow = False
                     st.rerun()
             return True
