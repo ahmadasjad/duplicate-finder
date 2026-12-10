@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 import logging
-from typing import Union
+from typing import Tuple, Union
 
 logger = logging.getLogger(__name__)
 CACHE_DIR = '.local/.cache'  # Default cache directory
@@ -18,7 +18,7 @@ class DriveCache:
     """
     def __init__(self, cache_dir: str = CACHE_DIR):
         self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.cache_dir / "gdrive_cache.db"
         self._init_db()
 
@@ -66,14 +66,24 @@ class DriveCache:
             """)
 
             # Table for cached pairwise similarity scores between two files.
-            # We store file_a and file_b as the sorted pair so (a,b) == (b,a)
+            # Scoped by (file_a, file_b, config_key) with file fingerprints to prevent stale hits.
+            existing_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(similarity_cache)").fetchall()
+            }
+            required_cols = {"file_a", "file_b", "config_key", "fingerprint_a", "fingerprint_b", "similarity", "timestamp"}
+            if existing_cols and not required_cols.issubset(existing_cols):
+                conn.execute("DROP TABLE similarity_cache")
+
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS similarity_cache (
                     file_a TEXT NOT NULL,
                     file_b TEXT NOT NULL,
+                    config_key TEXT NOT NULL DEFAULT '',
+                    fingerprint_a TEXT NOT NULL DEFAULT '',
+                    fingerprint_b TEXT NOT NULL DEFAULT '',
                     similarity REAL NOT NULL,
-                    timestamp INTEGER,
-                    PRIMARY KEY (file_a, file_b)
+                    timestamp INTEGER NOT NULL,
+                    PRIMARY KEY (file_a, file_b, config_key)
                 )
             """)
 
@@ -257,53 +267,90 @@ class DriveCache:
                 (file_id, media_type, media_content, current_time)
             )
 
-    def get_similarity_score(self, file_a: str, file_b: str, max_age_hours: int = 24):
-        """Retrieve a cached similarity score for a pair of files if available and not expired.
+    @staticmethod
+    def _normalize_similarity_pair(
+        file_a: str,
+        file_b: str,
+        fingerprint_a: str = "",
+        fingerprint_b: str = "",
+    ) -> Tuple[str, str, str, str]:
+        """Return canonical (file_a, file_b, fingerprint_a, fingerprint_b) ordered by file id."""
+        id_a, id_b = str(file_a), str(file_b)
+        fp_a, fp_b = str(fingerprint_a or ""), str(fingerprint_b or "")
+        if id_a <= id_b:
+            return id_a, id_b, fp_a, fp_b
+        return id_b, id_a, fp_b, fp_a
+
+    def get_similarity_score(
+        self,
+        file_a: str,
+        file_b: str,
+        max_age_hours: int = 24,
+        config_key: str = "",
+        fingerprint_a: str = "",
+        fingerprint_b: str = "",
+    ):
+        """Retrieve a cached similarity score for a pair of files if valid and not expired.
 
         Returns:
             float | None
         """
-        # Ensure ordering so (a,b) == (b,a)
-        a, b = sorted((str(file_a), str(file_b)))
+        a, b, fp_a, fp_b = self._normalize_similarity_pair(file_a, file_b, fingerprint_a, fingerprint_b)
+        cfg = str(config_key or "")
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.execute(
                     """
-                    SELECT similarity, timestamp
+                    SELECT similarity, timestamp, fingerprint_a, fingerprint_b
                     FROM similarity_cache
-                    WHERE file_a = ? AND file_b = ?
+                    WHERE file_a = ? AND file_b = ? AND config_key = ?
                     """,
-                    (a, b)
+                    (a, b, cfg),
                 )
                 result = cursor.fetchone()
                 if result:
-                    similarity, timestamp = result
-                    age_hours = (time.time() - timestamp) / 3600
-                    if age_hours < max_age_hours:
-                        logger.debug("Cache hit for similarity %s-%s", a, b)
+                    similarity, timestamp, cached_fp_a, cached_fp_b = result
+                    is_fresh = (
+                        timestamp is not None
+                        and ((time.time() - timestamp) / 3600) < max_age_hours
+                    )
+                    if is_fresh and cached_fp_a == fp_a and cached_fp_b == fp_b:
+                        logger.debug("Cache hit for similarity %s-%s (%s)", a, b, cfg)
                         return similarity
-                    else:
-                        # expired -> remove entry
-                        conn.execute("DELETE FROM similarity_cache WHERE file_a = ? AND file_b = ?", (a, b))
+
+                    # Expired, corrupt timestamp, or file modified -> remove entry
+                    conn.execute(
+                        "DELETE FROM similarity_cache WHERE file_a = ? AND file_b = ? AND config_key = ?",
+                        (a, b, cfg),
+                    )
         except Exception as e:
             logger.exception("Failed to read similarity cache for %s-%s: %s", a, b, e)
         return None
 
-    def cache_similarity_score(self, file_a: str, file_b: str, similarity: float):
+    def cache_similarity_score(
+        self,
+        file_a: str,
+        file_b: str,
+        similarity: float,
+        config_key: str = "",
+        fingerprint_a: str = "",
+        fingerprint_b: str = "",
+    ):
         """Store or update a cached similarity score for a pair of files."""
-        a, b = sorted((str(file_a), str(file_b)))
+        a, b, fp_a, fp_b = self._normalize_similarity_pair(file_a, file_b, fingerprint_a, fingerprint_b)
+        cfg = str(config_key or "")
         current_time = int(time.time())
         try:
             with sqlite3.connect(self.db_path) as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO similarity_cache
-                    (file_a, file_b, similarity, timestamp)
-                    VALUES (?, ?, ?, ?)
+                    (file_a, file_b, config_key, fingerprint_a, fingerprint_b, similarity, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (a, b, float(similarity), current_time)
+                    (a, b, cfg, fp_a, fp_b, float(similarity), current_time),
                 )
-                logger.debug("Cached similarity for %s-%s = %s", a, b, similarity)
+                logger.debug("Cached similarity for %s-%s (%s) = %s", a, b, cfg, similarity)
         except Exception as e:
             logger.exception("Failed to write similarity cache for %s-%s: %s", a, b, e)
 

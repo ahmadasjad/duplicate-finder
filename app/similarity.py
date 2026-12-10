@@ -2,6 +2,7 @@
 
 import os
 import hashlib
+import json
 import logging
 from typing import Dict, List, Tuple, Optional, Set
 from dataclasses import dataclass
@@ -330,6 +331,36 @@ class SimilarityDetector:
         # Return clusters with at least 2 files
         return [cluster for cluster in clusters.values() if len(cluster) >= 2]
 
+    def _get_cache_config_key(self) -> str:
+        """Return a stable cache key capturing active threshold and enabled similarity methods."""
+        payload = {
+            "threshold": round(float(self.config.threshold), 6),
+            "methods": sorted(method.value for method in self._get_ordered_methods()),
+        }
+        encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:16]
+
+    @staticmethod
+    def _get_file_fingerprint(file_obj) -> str:
+        """Build a lightweight version fingerprint so edited files invalidate cached scores."""
+        if isinstance(file_obj, dict):
+            path = file_obj.get("path")
+            if isinstance(path, str) and path:
+                try:
+                    stat = os.stat(path)
+                    return f"local:{stat.st_size}:{stat.st_mtime_ns}"
+                except OSError:
+                    pass
+
+            size = file_obj.get("size")
+            modified = file_obj.get("modifiedTime")
+            md5 = file_obj.get("md5Checksum") or file_obj.get("md5_hash") or file_obj.get("md5")
+            if any(v is not None and v != "" for v in (size, modified, md5)):
+                return f"meta:{size}:{modified}:{md5}"
+
+        file_hash = file_obj.get_file_hash() if hasattr(file_obj, "get_file_hash") else None
+        return f"hash:{file_hash}" if file_hash else ""
+
     def get_similarity_score(self, file1: dict, file2: dict) -> float:
         """
         Get the cached similarity score between two files, if available.
@@ -337,13 +368,29 @@ class SimilarityDetector:
         Returns:
             Float similarity score or 0.0 if not found
         """
+        config_key = self._get_cache_config_key()
+        fp1 = self._get_file_fingerprint(file1)
+        fp2 = self._get_file_fingerprint(file2)
 
-        existing_score = self.cache_manager.get_similarity_score(file1.get_id(), file2.get_id())
+        existing_score = self.cache_manager.get_similarity_score(
+            file1.get_id(),
+            file2.get_id(),
+            config_key=config_key,
+            fingerprint_a=fp1,
+            fingerprint_b=fp2,
+        )
         if existing_score is not None:
             return float(existing_score)
 
         similarity_score = self._calculate_similarity(file1, file2)
-        self.cache_manager.cache_similarity_score(file1.get_id(), file2.get_id(), similarity_score)
+        self.cache_manager.cache_similarity_score(
+            file1.get_id(),
+            file2.get_id(),
+            similarity_score,
+            config_key=config_key,
+            fingerprint_a=fp1,
+            fingerprint_b=fp2,
+        )
 
         return similarity_score
 
