@@ -268,6 +268,36 @@ class DriveCache:
                 )
             )
 
+    @staticmethod
+    def _is_media_entry_fresh(
+        conn: sqlite3.Connection,
+        file_id: str,
+        timestamp: int,
+        max_age_hours: int,
+    ) -> bool:
+        """Return True if a media_storage row is still fresh; delete it otherwise."""
+        age_hours = (time.time() - timestamp) / 3600
+        if age_hours < max_age_hours:
+            return True
+        conn.execute("DELETE FROM media_storage WHERE file_id = ?", (file_id,))
+        return False
+
+    def has_cached_media(self, file_id: str, max_age_hours: int = 24) -> bool:
+        """Check whether fresh cached media exists without loading media_blob into RAM."""
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT timestamp
+                FROM media_storage
+                WHERE file_id = ?
+                """,
+                (file_id,)
+            )
+            result = cursor.fetchone()
+            if result and self._is_media_entry_fresh(conn, file_id, result[0], max_age_hours):
+                return True
+        return False
+
     def get_cached_media(self, file_id: str, max_age_hours: int = 24) -> Union[bytes, None]:
         """Get cached media content for a specific file if available and not expired"""
         with self._get_connection() as conn:
@@ -282,19 +312,14 @@ class DriveCache:
             result = cursor.fetchone()
 
             if result:
-                media_type, media_blob, timestamp = result
-                age_hours = (time.time() - timestamp) / 3600
-
-                if age_hours < max_age_hours:
+                _media_type, media_blob, timestamp = result
+                if self._is_media_entry_fresh(conn, file_id, timestamp, max_age_hours):
                     logger.debug(f"Cache hit for media {file_id}")
                     return media_blob
-                else:
-                    # Clean up expired entry
-                    conn.execute("DELETE FROM media_storage WHERE file_id = ?", (file_id,))
 
         return None
 
-    def cache_media(self, file_id: str, media_type: str | None, media_content: bytes):
+    def cache_media(self, file_id: str, media_type: Optional[str], media_content: bytes):
         """
         Cache media content for a file
 

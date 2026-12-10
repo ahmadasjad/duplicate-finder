@@ -224,11 +224,16 @@ class GoogleDriveProvider(BaseStorageProvider):
         # Configuration for batch processing
         BATCH_SIZE = GDRIVE_PREFETCH_BATCH_SIZE
 
-        file_ids = [
-            file_obj.get('id')
-            for file_obj in files
-            if isinstance(file_obj, dict) and file_obj.get('id')
-        ]
+        file_ids: List[str] = []
+        mime_types: Dict[str, Optional[str]] = {}
+        for file_obj in files:
+            if not isinstance(file_obj, dict):
+                continue
+            file_id = file_obj.get('id')
+            if not file_id or file_id in mime_types:
+                continue
+            file_ids.append(file_id)
+            mime_types[file_id] = file_obj.get('mimeType')
         if not file_ids:
             return
 
@@ -262,45 +267,28 @@ class GoogleDriveProvider(BaseStorageProvider):
                 )
 
             try:
-                # Check cache first for each file in batch
-                uncached_ids = []
-                for file_id in batch:
-                    cached_media = self.google_service.drive_cache.get_cached_media(file_id)
-                    if cached_media is not None:
-                        # If found in cache, update the file object with reference
-                        for file_obj in files:
-                            if file_obj.get('id') == file_id:
-                                file_obj['_prefetched_media'] = cached_media
-                                break
-                    else:
-                        uncached_ids.append(file_id)
+                # Warm SQLite disk cache without loading already-cached blobs or
+                # retaining raw media buffers in memory on scanned file dicts.
+                uncached_ids = [
+                    file_id
+                    for file_id in batch
+                    if not self.google_service.drive_cache.has_cached_media(file_id)
+                ]
 
-                # Only fetch uncached files
                 if uncached_ids:
-                    media_map = self._run_coroutine(
+                    batch_mime_types = {fid: mime_types.get(fid) for fid in uncached_ids}
+                    self._run_coroutine(
                         self.google_service.prefetch_media(
                             uncached_ids,
                             is_thumbnail=False,
-                            progress_callback=lambda p, s: progress_callback(batch_progress + (p * len(uncached_ids)/len(file_ids)), s),
+                            cache_only=True,
+                            mime_types=batch_mime_types,
+                            progress_callback=lambda p, s: progress_callback(
+                                batch_progress + (p * len(uncached_ids) / len(file_ids)),
+                                s,
+                            ),
                         )
-                    ) or {}
-
-                    # Store fetched media in cache and update file objects with references
-                    for file_obj in files[i:i + BATCH_SIZE]:
-                        file_id = file_obj.get('id')
-                        if not file_id or file_id not in media_map:
-                            continue
-
-                        media_bytes = media_map.get(file_id)
-                        if media_bytes is not None:
-                            # Store in cache instead of memory
-                            self.google_service.drive_cache.cache_media(
-                                file_id,
-                                file_obj.get('mimeType'),
-                                media_bytes
-                            )
-                            # Update file object with reference to the same media bytes
-                            file_obj['_prefetched_media'] = media_bytes
+                    )
 
             except Exception as exc:
                 logger.exception("Failed to prefetch batch of Google Drive media: %s", exc)
@@ -553,13 +541,23 @@ class GoogleDriveProvider(BaseStorageProvider):
             return {}
 
         storage_key = '_prefetched_thumbnail' if thumbnails_only else '_prefetched_media'
+        max_memory_bytes = max(0, int(GDRIVE_PREFETCH_MAX_MEMORY_MB)) * 1024 * 1024
+        retained_bytes = 0
         for file_id, content in results.items():
             if content is None:
                 continue
             target = file_map.get(file_id)
             if target is None:
                 continue
+            if max_memory_bytes <= 0 or retained_bytes + len(content) > max_memory_bytes:
+                logger.debug(
+                    "Skipping in-memory attachment for %s: prefetch memory budget (%d MB) reached",
+                    file_id,
+                    GDRIVE_PREFETCH_MAX_MEMORY_MB,
+                )
+                continue
             target[storage_key] = content
+            retained_bytes += len(content)
 
         return results
 
@@ -657,8 +655,6 @@ class GoogleDriveProvider(BaseStorageProvider):
 
         try:
             file_content = self.google_service.get_file_media(file_id=file_id)
-            if file_content:
-                file['_prefetched_media'] = file_content
             return self._create_image_thumbnail(file_content, file_name) if file_content else False
         except Exception as e:
             logger.exception(e)
@@ -701,7 +697,6 @@ class GoogleDriveProvider(BaseStorageProvider):
         try:
             pdf_content = self.google_service.get_file_media(file_id=file_id)
             if pdf_content:
-                file['_prefetched_media'] = pdf_content
                 from ...preview import preview_blob_inline
                 preview_blob_inline(pdf_content, 'pdf')
         except Exception as e:

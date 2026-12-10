@@ -1,5 +1,6 @@
 import os
 import logging
+import threading
 import requests
 import asyncio
 
@@ -307,18 +308,51 @@ The authorization code format is incorrect.
             )
             return None
 
-    def _fetch_and_cache_media(self, file_id: str, is_thumbnail: bool) -> Optional[bytes]:
+    def _download_and_store_media(
+        self,
+        file_id: str,
+        cache_key: str,
+        is_thumbnail: bool,
+        media_type: Optional[str] = None,
+    ) -> Optional[bytes]:
+        media_content = self._download_file_media(file_id, is_thumbnail)
+        if media_content is not None:
+            self._cache_media(cache_key, media_type, media_content)
+            type(self).fresh_media_hit_count += 1
+            logger.debug("Total fresh media hits: %d", self.fresh_media_hit_count)
+        return media_content
+
+    def _fetch_and_cache_media(
+        self,
+        file_id: str,
+        is_thumbnail: bool,
+        media_type: Optional[str] = None,
+    ) -> Optional[bytes]:
         cache_key = self._media_cache_key(file_id, is_thumbnail)
         cached_media = self._get_cached_media(cache_key)
         if cached_media is not None:
             return cached_media
 
-        media_content = self._download_file_media(file_id, is_thumbnail)
-        if media_content is not None:
-            self._cache_media(cache_key, None, media_content)
-            type(self).fresh_media_hit_count += 1
-            logger.debug("Total fresh media hits: %d", self.fresh_media_hit_count)
-        return media_content
+        return self._download_and_store_media(
+            file_id, cache_key, is_thumbnail, media_type=media_type
+        )
+
+    def _ensure_media_cached(
+        self,
+        file_id: str,
+        is_thumbnail: bool,
+        media_type: Optional[str] = None,
+    ) -> bool:
+        """Download and cache media only when missing, without returning payload bytes."""
+        cache_key = self._media_cache_key(file_id, is_thumbnail)
+        if self.drive_cache.has_cached_media(cache_key):
+            return True
+        return (
+            self._download_and_store_media(
+                file_id, cache_key, is_thumbnail, media_type=media_type
+            )
+            is not None
+        )
 
     async def prefetch_media(
         self,
@@ -326,7 +360,9 @@ The authorization code format is incorrect.
         *,
         is_thumbnail: bool = False,
         concurrency: Optional[int] = None,
-        progress_callback=None
+        progress_callback=None,
+        cache_only: bool = False,
+        mime_types: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Optional[bytes]]:
         # Process one file at a time to prevent SSL/memory issues
         MAX_RETRIES = 3
@@ -351,11 +387,15 @@ The authorization code format is incorrect.
         # Check cache first
         for file_id in unique_ids:
             cache_key = self._media_cache_key(file_id, is_thumbnail)
-            cached = self._get_cached_media(cache_key)
-            if cached is not None:
-                results[file_id] = cached
+            if cache_only:
+                if not self.drive_cache.has_cached_media(cache_key):
+                    uncached.append(file_id)
             else:
-                uncached.append(file_id)
+                cached = self._get_cached_media(cache_key)
+                if cached is not None:
+                    results[file_id] = cached
+                else:
+                    uncached.append(file_id)
 
         if not uncached:
             return results
@@ -364,36 +404,51 @@ The authorization code format is incorrect.
         total_files = len(uncached)
         completed = 0
         loop = asyncio.get_running_loop()
+        worker = self._ensure_media_cached if cache_only else self._fetch_and_cache_media
+        caller_tid = threading.get_ident()
+
+        def _run_media_worker(fid: str, thumb: bool, mtype: Optional[str]):
+            try:
+                return worker(fid, thumb, mtype)
+            finally:
+                if threading.get_ident() != caller_tid and hasattr(self.drive_cache, "close"):
+                    try:
+                        self.drive_cache.close()
+                    except Exception:
+                        pass
 
         # Process files sequentially to prevent memory/SSL issues
         for file_id in uncached:
+            media_type = mime_types.get(file_id) if mime_types else None
             try:
                 # Run file download in executor to prevent blocking
-                media_content = await loop.run_in_executor(
+                outcome = await loop.run_in_executor(
                     None,
-                    self._fetch_and_cache_media,
+                    _run_media_worker,
                     file_id,
                     is_thumbnail,
+                    media_type,
                 )
 
-                if media_content is not None:
-                    results[file_id] = media_content
-                else:
-                    # Retry on failure
-                    retries = 0
-                    while retries < MAX_RETRIES and media_content is None:
-                        logger.debug("Retrying fetch for file %s (attempt %d)", file_id, retries + 1)
-                        await asyncio.sleep(1)  # Add delay between retries
-                        media_content = await loop.run_in_executor(
-                            None,
-                            self._fetch_and_cache_media,
-                            file_id,
-                            is_thumbnail
-                        )
-                        retries += 1
+                retries = 0
+                while retries < MAX_RETRIES and ((not outcome) if cache_only else (outcome is None)):
+                    logger.debug("Retrying fetch for file %s (attempt %d)", file_id, retries + 1)
+                    await asyncio.sleep(1)  # Add delay between retries
+                    outcome = await loop.run_in_executor(
+                        None,
+                        _run_media_worker,
+                        file_id,
+                        is_thumbnail,
+                        media_type,
+                    )
+                    retries += 1
 
-                    results[file_id] = media_content
-                    if media_content is None:
+                if cache_only:
+                    if not outcome:
+                        logger.debug("Failed to fetch media for file %s after %d retries", file_id, MAX_RETRIES)
+                else:
+                    results[file_id] = outcome  # type: ignore[assignment]
+                    if outcome is None:
                         logger.debug("Failed to fetch media for file %s after %d retries", file_id, MAX_RETRIES)
 
             except Exception as exc:
@@ -403,7 +458,8 @@ The authorization code format is incorrect.
                     file_id,
                     exc
                 )
-                results[file_id] = None
+                if not cache_only:
+                    results[file_id] = None
 
             # Update progress
             completed += 1

@@ -53,13 +53,14 @@ class TestProgressBoundsAndMonotonicity(unittest.TestCase):
             provider._SCAN_MEDIA_PREFETCH_PROGRESS_PORTION = portion
             provider._run_coroutine = asyncio.run
 
-            async def _fake_prefetch(ids, is_thumbnail=False, progress_callback=None):
+            async def _fake_prefetch(ids, is_thumbnail=False, progress_callback=None, **_kwargs):
                 if progress_callback:
                     progress_callback(0.5, "half")
                     progress_callback(1.0, "done")
-                return {fid: b"bytes" for fid in ids}
+                return {} if _kwargs.get("cache_only") else {fid: b"bytes" for fid in ids}
 
             provider.google_service = unittest.mock.MagicMock()
+            provider.google_service.drive_cache.has_cached_media.return_value = False
             provider.google_service.drive_cache.get_cached_media.return_value = None
             provider.google_service.prefetch_media = _fake_prefetch
 
@@ -82,6 +83,7 @@ class TestProgressBoundsAndMonotonicity(unittest.TestCase):
         provider._run_coroutine = asyncio.run
         provider.google_service = unittest.mock.MagicMock()
         provider.google_service.is_user_authenticated.return_value = True
+        provider.google_service.drive_cache.has_cached_media.return_value = True
         provider.google_service.drive_cache.get_cached_media.return_value = b"img"
 
         files = [
