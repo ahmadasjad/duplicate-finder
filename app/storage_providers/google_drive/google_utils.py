@@ -1,5 +1,7 @@
 import os
 import logging
+import contextlib
+import concurrent.futures
 import threading
 import requests
 import asyncio
@@ -39,6 +41,11 @@ class GoogleService():
         from .cache_manager import DriveCache
         self.drive_cache = DriveCache()
         self.root_folder_id = None  # Will be set after service is built
+        self._thread_local = threading.local()
+        self._service_lock = threading.Lock()
+        self._hit_lock = threading.Lock()
+        self._built_with_credentials = False
+        self._service_creator_tid = None
 
     def _setup_credentials(self):
         """Setup Google Drive API credentials"""
@@ -48,16 +55,59 @@ class GoogleService():
             self.authenticated = True
             self._build_service()
 
+    def _get_thread_local(self) -> threading.local:
+        thread_local = getattr(self, "_thread_local", None)
+        if thread_local is None:
+            thread_local = threading.local()
+            self._thread_local = thread_local
+        return thread_local
+
+    def _get_service_lock(self) -> threading.Lock:
+        lock = getattr(self, "_service_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._service_lock = lock
+        return lock
+
+    def _get_hit_lock(self) -> threading.Lock:
+        lock = getattr(self, "_hit_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._hit_lock = lock
+        return lock
+
     def _build_service(self):
-        """Build Google Drive API service"""
+        """Build Google Drive API service."""
         try:
             from googleapiclient.discovery import build
             if self.credentials:
-                self.service = build('drive', 'v3', credentials=self.credentials)
+                service = build('drive', 'v3', credentials=self.credentials)
+                self.service = service
+                self._built_with_credentials = True
+                self._service_creator_tid = threading.get_ident()
+                self._get_thread_local().service = service
                 return True
         except ImportError:
             return False
         return False
+
+    def _get_thread_service(self):
+        """Return a thread-safe Drive API client and synchronization context."""
+        if getattr(self, "_built_with_credentials", False) and getattr(self, "credentials", None):
+            thread_local = self._get_thread_local()
+            thread_service = getattr(thread_local, "service", None)
+            if thread_service is None:
+                if (
+                    threading.get_ident() == getattr(self, "_service_creator_tid", None)
+                    and getattr(self, "service", None) is not None
+                ):
+                    thread_service = self.service
+                else:
+                    from googleapiclient.discovery import build
+                    thread_service = build('drive', 'v3', credentials=self.credentials)
+                thread_local.service = thread_service
+            return thread_service, contextlib.nullcontext()
+        return getattr(self, "service", None), self._get_service_lock()
 
     def generate_auth_url(self):
         """Generate authentication URL for user to visit"""
@@ -201,7 +251,8 @@ The authorization code format is incorrect.
 
     def get_file_service(self):
         logger.debug("Getting Google Drive file service")
-        return self.service.files()
+        service, _ = self._get_thread_service()
+        return service.files() if service else None
 
     def _media_cache_key(self, file_id: str, is_thumbnail: bool) -> str:
         suffix = "_thumb" if is_thumbnail else ""
@@ -214,7 +265,8 @@ The authorization code format is incorrect.
         self.drive_cache.cache_media(cache_key, media_type, media_content)
 
     def _download_file_media(self, file_id: str, is_thumbnail: bool) -> Optional[bytes]:
-        if not self.service:
+        service, service_guard = self._get_thread_service()
+        if not service:
             logger.error("Google Drive service is not initialized.")
             return None
 
@@ -274,7 +326,8 @@ The authorization code format is incorrect.
                     logger.debug(f"Using cached size for file {file_id}: {file_size} bytes")
                 else:
                     # Get file metadata from API to check size
-                    file_metadata = self.service.files().get(fileId=file_id, fields="size,id,name,mimeType").execute()
+                    with service_guard:
+                        file_metadata = service.files().get(fileId=file_id, fields="size,id,name,mimeType").execute()
                     if file_metadata:
                         # Cache the metadata for future use
                         self.drive_cache.cache_file_details(file_metadata)
@@ -286,8 +339,9 @@ The authorization code format is incorrect.
                     return None
 
                 # Download the file with size limit
-                request = self.service.files().get_media(fileId=file_id)
-                response = request.execute()
+                with service_guard:
+                    request = service.files().get_media(fileId=file_id)
+                    response = request.execute()
 
                 if isinstance(response, bytes) and len(response) <= MAX_FILE_SIZE:
                     return response
@@ -318,8 +372,10 @@ The authorization code format is incorrect.
         media_content = self._download_file_media(file_id, is_thumbnail)
         if media_content is not None:
             self._cache_media(cache_key, media_type, media_content)
-            type(self).fresh_media_hit_count += 1
-            logger.debug("Total fresh media hits: %d", self.fresh_media_hit_count)
+            with self._get_hit_lock():
+                type(self).fresh_media_hit_count += 1
+                hit_count = type(self).fresh_media_hit_count
+            logger.debug("Total fresh media hits: %d", hit_count)
         return media_content
 
     def _fetch_and_cache_media(
@@ -364,9 +420,7 @@ The authorization code format is incorrect.
         cache_only: bool = False,
         mime_types: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Optional[bytes]]:
-        # Process one file at a time to prevent SSL/memory issues
         MAX_RETRIES = 3
-        DELAY_BETWEEN_FILES = 0.02  # seconds
 
         unique_ids: List[str] = []
         seen = set()
@@ -400,12 +454,19 @@ The authorization code format is incorrect.
         if not uncached:
             return results
 
-        # Process files one at a time
+        raw_concurrency = concurrency if concurrency is not None else self._DEFAULT_MEDIA_CONCURRENCY
+        try:
+            parsed_concurrency = int(raw_concurrency)
+        except (TypeError, ValueError):
+            parsed_concurrency = 1
+        effective_concurrency = max(1, min(parsed_concurrency, len(uncached), 32))
+
         total_files = len(uncached)
         completed = 0
         loop = asyncio.get_running_loop()
         worker = self._ensure_media_cached if cache_only else self._fetch_and_cache_media
         caller_tid = threading.get_ident()
+        semaphore = asyncio.Semaphore(effective_concurrency)
 
         def _run_media_worker(fid: str, thumb: bool, mtype: Optional[str]):
             try:
@@ -417,61 +478,56 @@ The authorization code format is incorrect.
                     except Exception:
                         pass
 
-        # Process files sequentially to prevent memory/SSL issues
-        for file_id in uncached:
+        async def _fetch_one(file_id: str, executor: concurrent.futures.ThreadPoolExecutor):
+            nonlocal completed
             media_type = mime_types.get(file_id) if mime_types else None
-            try:
-                # Run file download in executor to prevent blocking
-                outcome = await loop.run_in_executor(
-                    None,
-                    _run_media_worker,
-                    file_id,
-                    is_thumbnail,
-                    media_type,
-                )
-
-                retries = 0
-                while retries < MAX_RETRIES and ((not outcome) if cache_only else (outcome is None)):
-                    logger.debug("Retrying fetch for file %s (attempt %d)", file_id, retries + 1)
-                    await asyncio.sleep(1)  # Add delay between retries
+            async with semaphore:
+                try:
                     outcome = await loop.run_in_executor(
-                        None,
+                        executor,
                         _run_media_worker,
                         file_id,
                         is_thumbnail,
                         media_type,
                     )
-                    retries += 1
 
-                if cache_only:
-                    if not outcome:
-                        logger.debug("Failed to fetch media for file %s after %d retries", file_id, MAX_RETRIES)
-                else:
-                    results[file_id] = outcome  # type: ignore[assignment]
-                    if outcome is None:
-                        logger.debug("Failed to fetch media for file %s after %d retries", file_id, MAX_RETRIES)
+                    retries = 0
+                    while retries < MAX_RETRIES and ((not outcome) if cache_only else (outcome is None)):
+                        logger.debug("Retrying fetch for file %s (attempt %d)", file_id, retries + 1)
+                        await asyncio.sleep(1)
+                        outcome = await loop.run_in_executor(
+                            executor,
+                            _run_media_worker,
+                            file_id,
+                            is_thumbnail,
+                            media_type,
+                        )
+                        retries += 1
 
-            except Exception as exc:
-                logger.warning(
-                    "Error fetching %s for file %s: %s",
-                    "thumbnail" if is_thumbnail else "media",
-                    file_id,
-                    exc
-                )
-                if not cache_only:
-                    results[file_id] = None
+                    if cache_only:
+                        if not outcome:
+                            logger.debug("Failed to fetch media for file %s after %d retries", file_id, MAX_RETRIES)
+                    else:
+                        results[file_id] = outcome  # type: ignore[assignment]
+                        if outcome is None:
+                            logger.debug("Failed to fetch media for file %s after %d retries", file_id, MAX_RETRIES)
 
-            # Update progress
-            completed += 1
-            if progress_callback:
-                progress_callback(completed / total_files, f"Fetched media {completed}/{total_files}")
+                except Exception as exc:
+                    logger.warning(
+                        "Error fetching %s for file %s: %s",
+                        "thumbnail" if is_thumbnail else "media",
+                        file_id,
+                        exc,
+                    )
+                    if not cache_only:
+                        results[file_id] = None
+                finally:
+                    completed += 1
+                    if progress_callback:
+                        progress_callback(completed / total_files, f"Fetched media {completed}/{total_files}")
 
-            # Add delay between files to prevent overloading
-            await asyncio.sleep(DELAY_BETWEEN_FILES)
-
-            # Force garbage collection after each file
-            import gc
-            gc.collect()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_concurrency) as executor:
+            await asyncio.gather(*(_fetch_one(file_id, executor) for file_id in uncached))
 
         return results
 

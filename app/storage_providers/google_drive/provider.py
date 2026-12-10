@@ -105,6 +105,13 @@ class GoogleDriveProvider(BaseStorageProvider):
                     error_holder["error"] = exc
                 finally:
                     new_loop.close()
+                    gs = getattr(self, "google_service", None)
+                    drive_cache = getattr(gs, "drive_cache", None) if gs is not None else None
+                    if drive_cache is not None and hasattr(drive_cache, "close"):
+                        try:
+                            drive_cache.close()
+                        except Exception:
+                            pass
 
             thread = Thread(target=runner, daemon=True)
             thread.start()
