@@ -1,5 +1,6 @@
 """Tests for similarity_cache cross-config isolation, file fingerprinting, and NULL timestamps."""
 
+import contextlib
 import importlib
 import os
 import sqlite3
@@ -23,29 +24,28 @@ class TestSimilarityCachePoisoning(unittest.TestCase):
     def test_threshold_and_method_changes_do_not_poison_cached_scores(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = cache_mod.DriveCache(cache_dir=tmpdir)
+            self.addCleanup(cache.close)
             f1 = gd_mod.GoogleDriveFile(drive=None, id="a", name="a.txt", size=10, md5Checksum="m1")
             f2 = gd_mod.GoogleDriveFile(drive=None, id="b", name="b.txt", size=10, md5Checksum="m2")
 
             # Low-threshold detector exits early / produces 0.75
-            det_low = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.7))
-            det_low.cache_manager = cache
+            det_low = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.7), cache_manager=cache)
             with patch.object(det_low, "_calculate_similarity", return_value=0.75) as calc_low:
                 self.assertEqual(det_low.get_similarity_score(f1, f2), 0.75)
                 self.assertEqual(det_low.get_similarity_score(f2, f1), 0.75)
                 self.assertEqual(calc_low.call_count, 1)
 
             # Higher-threshold detector must NOT reuse 0.75 from the 0.70 config
-            det_high = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.95))
-            det_high.cache_manager = cache
+            det_high = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.95), cache_manager=cache)
             with patch.object(det_high, "_calculate_similarity", return_value=0.98) as calc_high:
                 self.assertEqual(det_high.get_similarity_score(f1, f2), 0.98)
                 self.assertEqual(calc_high.call_count, 1)
 
             # Different enabled methods under the same threshold must also miss
             det_no_img = sim_mod.SimilarityDetector(
-                sim_mod.SimilarityConfig(threshold=0.95, enable_image_similarity=False)
+                sim_mod.SimilarityConfig(threshold=0.95, enable_image_similarity=False),
+                cache_manager=cache,
             )
-            det_no_img.cache_manager = cache
             with patch.object(det_no_img, "_calculate_similarity", return_value=0.40) as calc_diff:
                 self.assertEqual(det_no_img.get_similarity_score(f1, f2), 0.40)
                 self.assertEqual(calc_diff.call_count, 1)
@@ -60,8 +60,8 @@ class TestSimilarityCachePoisoning(unittest.TestCase):
                 f.write("original two")
 
             cache = cache_mod.DriveCache(cache_dir=os.path.join(tmpdir, "cache"))
-            det = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.8))
-            det.cache_manager = cache
+            self.addCleanup(cache.close)
+            det = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.8), cache_manager=cache)
 
             lf1 = local_mod.LocalFile({"path": p1, "id": p1})
             lf2 = local_mod.LocalFile({"path": p2, "id": p2})
@@ -83,8 +83,8 @@ class TestSimilarityCachePoisoning(unittest.TestCase):
     def test_gdrive_metadata_change_invalidates_cached_score(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = cache_mod.DriveCache(cache_dir=tmpdir)
-            det = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.8))
-            det.cache_manager = cache
+            self.addCleanup(cache.close)
+            det = sim_mod.SimilarityDetector(sim_mod.SimilarityConfig(threshold=0.8), cache_manager=cache)
 
             f1 = gd_mod.GoogleDriveFile(drive=None, id="1", name="a.jpg", size=100, md5Checksum="hash1")
             f2_v1 = gd_mod.GoogleDriveFile(drive=None, id="2", name="b.jpg", size=100, md5Checksum="hash2")
@@ -99,6 +99,7 @@ class TestSimilarityCachePoisoning(unittest.TestCase):
     def test_reversed_pair_preserves_fingerprints_and_null_timestamp_is_handled(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = cache_mod.DriveCache(cache_dir=tmpdir)
+            self.addCleanup(cache.close)
             cache.cache_similarity_score("z_id", "a_id", 0.88, config_key="cfg1", fingerprint_a="fp_z", fingerprint_b="fp_a")
 
             # Swapped query order matches stored normalized fingerprints
@@ -112,7 +113,8 @@ class TestSimilarityCachePoisoning(unittest.TestCase):
             )
 
             # Simulate a table with nullable timestamp and a NULL row
-            with sqlite3.connect(cache.db_path) as conn:
+            cache.close()
+            with contextlib.closing(sqlite3.connect(cache.db_path)) as conn, conn:
                 conn.execute("DROP TABLE similarity_cache")
                 conn.execute("""
                     CREATE TABLE similarity_cache (
@@ -133,14 +135,14 @@ class TestSimilarityCachePoisoning(unittest.TestCase):
             self.assertIsNone(
                 cache.get_similarity_score("a", "b", config_key="cfg", fingerprint_a="fp1", fingerprint_b="fp2")
             )
-            with sqlite3.connect(cache.db_path) as conn:
+            with contextlib.closing(sqlite3.connect(cache.db_path)) as conn:
                 remaining = conn.execute("SELECT COUNT(*) FROM similarity_cache").fetchone()[0]
             self.assertEqual(remaining, 0)
 
     def test_legacy_table_migration_and_delete_file_cache(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "gdrive_cache.db")
-            with sqlite3.connect(db_path) as conn:
+            with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE similarity_cache (
                         file_a TEXT NOT NULL,
@@ -154,6 +156,7 @@ class TestSimilarityCachePoisoning(unittest.TestCase):
 
             # Initializing DriveCache upgrades schema and drops legacy unkeyed rows
             cache = cache_mod.DriveCache(cache_dir=tmpdir)
+            self.addCleanup(cache.close)
             self.assertIsNone(cache.get_similarity_score("a", "b", config_key="cfg1"))
 
             cache.cache_similarity_score("file_1", "file_2", 0.9, config_key="cfg1", fingerprint_a="1", fingerprint_b="2")

@@ -1,6 +1,7 @@
 """Module for similarity-based duplicate detection."""
 
 import os
+from collections import OrderedDict
 import hashlib
 import json
 import logging
@@ -50,17 +51,28 @@ class SimilarityConfig:
 class SimilarityDetector:
     """Detects similar files using various algorithms."""
 
-    def __init__(self, config: SimilarityConfig):
+    def __init__(self, config: SimilarityConfig, cache_manager=None):
         self.config = config
         self._image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tiff', '.webp'}
         self._text_extensions = {'.txt', '.md', '.py', '.js', '.html', '.css', '.json', '.xml', '.csv'}
 
-        from app.storage_providers.google_drive.cache_manager import DriveCache
-        self.cache_manager = DriveCache()
+        if cache_manager is not None:
+            self.cache_manager = cache_manager
+        else:
+            from app.storage_providers.google_drive.cache_manager import DriveCache
+            self.cache_manager = DriveCache()
 
-        # Performance optimization: Cache feature vectors to avoid recomputation
+        # Performance optimization: Cache feature vectors and per-file decoded image artifacts
         self._feature_cache = {}
+        self._perceptual_hash_cache: Dict[str, Optional[int]] = {}
+        self._structural_image_cache: "OrderedDict[str, Optional[np.ndarray]]" = OrderedDict()
+        self._structural_cache_max_entries = 128
         self._optimization_threshold = 100  # Use optimized algorithm for large file sets
+
+    def close(self) -> None:
+        """Release underlying cache manager resources."""
+        if hasattr(self, "cache_manager") and self.cache_manager is not None:
+            self.cache_manager.close()
 
     def find_similar_files(self, files: List[dict], update_progress=None) -> Dict[str, List[dict]]:
         """
@@ -537,10 +549,19 @@ class SimilarityDetector:
             return 0.0
 
     def _calculate_perceptual_hash(self, image_file: dict) -> Optional[int]:
-        """Calculate perceptual hash of an image."""
+        """Calculate perceptual hash of an image, caching once per file."""
+        cache = getattr(self, "_perceptual_hash_cache", None)
+        file_id = image_file.get_id() if hasattr(image_file, "get_id") else None
+        if cache is not None and file_id is not None and file_id in cache:
+            return cache[file_id]
+
         image_path = image_file.get_path()
         try:
             img = image_file.get_image()
+            if img is None:
+                if cache is not None and file_id is not None:
+                    cache[file_id] = None
+                return None
 
             # Resize to 8x8
             img = cv2.resize(img, (8, 8))
@@ -555,10 +576,14 @@ class SimilarityDetector:
                     if img[i, j] > avg:
                         hash_value |= (1 << (i * 8 + j))
 
+            if cache is not None and file_id is not None:
+                cache[file_id] = hash_value
             return hash_value
 
         except Exception as e:
             logger.debug(f"Error calculating perceptual hash for {image_path}: {e}")
+            if cache is not None and file_id is not None:
+                cache[file_id] = None
             return None
 
     def _text_content_similarity(self, file1: dict, file2: dict) -> float:
@@ -609,6 +634,39 @@ class SimilarityDetector:
             logger.debug(f"Error calculating binary similarity: {e}")
             return 0.0
 
+    def _get_bounded_image(self, image_file: dict, max_dim: int = 512):
+        """Load image once per file, downsample to at most max_dim, and cache in bounded LRU."""
+        cache = getattr(self, "_structural_image_cache", None)
+        max_entries = getattr(self, "_structural_cache_max_entries", 128)
+        file_id = image_file.get_id() if hasattr(image_file, "get_id") else None
+
+        if cache is not None and file_id is not None and file_id in cache:
+            cache.move_to_end(file_id)
+            return cache[file_id]
+
+        img = image_file.get_image()
+        if img is None or img.ndim < 2 or img.shape[0] <= 0 or img.shape[1] <= 0:
+            if cache is not None and file_id is not None:
+                self._store_structural_cache(cache, file_id, None, max_entries)
+            return None
+
+        if img.shape[0] > max_dim or img.shape[1] > max_dim:
+            bounded_h = min(img.shape[0], max_dim)
+            bounded_w = min(img.shape[1], max_dim)
+            img = cv2.resize(img, (bounded_w, bounded_h), interpolation=cv2.INTER_AREA)
+
+        if cache is not None and file_id is not None:
+            self._store_structural_cache(cache, file_id, img, max_entries)
+        return img
+
+    @staticmethod
+    def _store_structural_cache(cache: OrderedDict, file_id: str, value, max_entries: int) -> None:
+        """Store an entry in the structural image cache while enforcing max_entries LRU cap."""
+        cache[file_id] = value
+        cache.move_to_end(file_id)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+
     def _image_structural_similarity(self, file1: dict, file2: dict) -> float:
         """Calculate structural similarity for images using normalized cross-correlation."""
 
@@ -617,9 +675,9 @@ class SimilarityDetector:
 
         max_dim = 512
         try:
-            # Load images
-            img1 = file1.get_image()
-            img2 = file2.get_image()
+            # Load bounded images (cached per file when get_id is available)
+            img1 = self._get_bounded_image(file1, max_dim=max_dim)
+            img2 = self._get_bounded_image(file2, max_dim=max_dim)
 
             if img1 is None or img2 is None or img1.ndim < 2 or img2.ndim < 2:
                 return 0.0

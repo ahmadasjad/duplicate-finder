@@ -143,7 +143,10 @@ class BaseStorageProvider(ABC):
             return "Identical files (same hash)"
 
         detector = self._build_similarity_detector(filters)
-        return detector.get_similarity_explanation(file1, file2)
+        try:
+            return detector.get_similarity_explanation(file1, file2)
+        finally:
+            detector.close()
 
     def find_duplicates_similar(self, all_files: List[dict], filters: ScanFilterOptions, exact_groups, update_progress=None) -> dict:
         """Run SimilarityDetector on provided file entries and return similar groups."""
@@ -158,8 +161,11 @@ class BaseStorageProvider(ABC):
         filtered_files = [f for f in all_files if f.get_id() not in exact_file_paths]
 
         detector = self._build_similarity_detector(filters)
-        # SimilarityDetector expects entries with 'path' key
-        return detector.find_similar_files(filtered_files, update_progress=update_progress)
+        try:
+            # SimilarityDetector expects entries with 'path' key
+            return detector.find_similar_files(filtered_files, update_progress=update_progress)
+        finally:
+            detector.close()
 
     def _merge_exact_and_similar(self, exact_groups: dict, similar_groups: dict) -> dict:
         """Merge exact and similar duplicate groups into a single dictionary."""

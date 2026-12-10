@@ -1,7 +1,9 @@
 """Cache manager for Google Drive files."""
 import sqlite3
 import json
+import threading
 import time
+import weakref
 from pathlib import Path
 import logging
 from typing import Tuple, Union
@@ -20,10 +22,55 @@ class DriveCache:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.cache_dir / "gdrive_cache.db"
+        self._local = threading.local()
+        self._thread_conns: list = []
+        self._conn_lock = threading.Lock()
+        self._finalizer = weakref.finalize(
+            self,
+            self._close_conns_for_current_thread,
+            self._thread_conns,
+            self._conn_lock,
+        )
         self._init_db()
 
+    @staticmethod
+    def _close_conns_for_current_thread(thread_conns: list, conn_lock: threading.Lock) -> None:
+        current_tid = threading.get_ident()
+        with conn_lock:
+            remaining = []
+            for tid, conn in thread_conns:
+                if tid == current_tid:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                else:
+                    remaining.append((tid, conn))
+            thread_conns[:] = remaining
+
+    def _get_connection(self) -> sqlite3.Connection:
+        """Return a reusable thread-local SQLite connection."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            self._local.conn = conn
+            with self._conn_lock:
+                self._thread_conns.append((threading.get_ident(), conn))
+        return conn
+
+    def close(self) -> None:
+        """Close the SQLite connection owned by the current thread, if open."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            self._local.conn = None
+            with self._conn_lock:
+                self._thread_conns[:] = [
+                    (tid, c) for tid, c in self._thread_conns if c is not conn
+                ]
+            conn.close()
+
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             # Table for file contents cache
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS file_cache (
@@ -88,7 +135,7 @@ class DriveCache:
             """)
 
     def get_cached_files(self, folder_id: str, recursive: bool, max_age_hours: int = 24):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 SELECT files_data, timestamp FROM file_cache
@@ -109,7 +156,7 @@ class DriveCache:
         return None
 
     def cache_files(self, folder_id: str, recursive: bool, files: list):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO file_cache (folder_id, is_recursive, files_data, timestamp)
@@ -120,7 +167,7 @@ class DriveCache:
 
     def get_cached_subfolders(self, parent_id: str, max_age_hours: int = 24):
         """Get cached subfolders for a parent folder if available and not expired"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 SELECT sub_folders, timestamp
@@ -164,7 +211,7 @@ class DriveCache:
             if folder.get('mimeType') == 'application/vnd.google-apps.folder'
         ]
 
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO folder_cache
@@ -176,7 +223,7 @@ class DriveCache:
 
     def get_cached_file_details(self, file_id: str, max_age_hours: int = 24) -> Union[dict, None]:
         """Get cached details for a specific file if available and not expired"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 SELECT meta_data, timestamp
@@ -207,7 +254,7 @@ class DriveCache:
             logger.debug("Caching file details for folder: %s",file_info['id'])
             logger.debug("folder name: %s", file_info.get('name', 'Unknown'))
         current_time = int(time.time())
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO file_details (
@@ -223,7 +270,7 @@ class DriveCache:
 
     def get_cached_media(self, file_id: str, max_age_hours: int = 24) -> Union[bytes, None]:
         """Get cached media content for a specific file if available and not expired"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 SELECT media_type, media_blob, timestamp
@@ -257,7 +304,7 @@ class DriveCache:
             media_content: The actual media content as bytes
         """
         current_time = int(time.time())
-        with sqlite3.connect(self.db_path) as conn:
+        with self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO media_storage (
@@ -298,7 +345,7 @@ class DriveCache:
         a, b, fp_a, fp_b = self._normalize_similarity_pair(file_a, file_b, fingerprint_a, fingerprint_b)
         cfg = str(config_key or "")
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._get_connection() as conn:
                 cursor = conn.execute(
                     """
                     SELECT similarity, timestamp, fingerprint_a, fingerprint_b
@@ -341,7 +388,7 @@ class DriveCache:
         cfg = str(config_key or "")
         current_time = int(time.time())
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._get_connection() as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO similarity_cache
@@ -367,7 +414,7 @@ class DriveCache:
               Consider breaking it into smaller methods and adding better error recovery.
         """
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._get_connection() as conn:
                 cursor = conn.cursor()
 
                 # Delete file details and media for the exact file_id
