@@ -1,7 +1,7 @@
 """Module for similarity-based duplicate detection."""
 
 import os
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import hashlib
 import json
 import logging
@@ -173,184 +173,267 @@ class SimilarityDetector:
 
         return similar_groups
 
+    @staticmethod
+    def _bit_count(value: int) -> int:
+        """Count set bits in an integer across Python 3.8+ versions."""
+        if hasattr(value, "bit_count"):
+            return value.bit_count()
+        return bin(value).count("1")
+
+    @staticmethod
+    def _add_candidate_pair(candidates: Dict[int, Set[int]], idx1: int, idx2: int) -> None:
+        """Register an undirected candidate pair (min_idx, max_idx)."""
+        if idx1 == idx2:
+            return
+        low, high = (idx1, idx2) if idx1 < idx2 else (idx2, idx1)
+        bucket = candidates.get(low)
+        if bucket is None:
+            candidates[low] = {high}
+        else:
+            bucket.add(high)
+
+    def _add_exact_hash_candidates(
+        self,
+        files: List[dict],
+        candidates: Dict[int, Set[int]],
+    ) -> None:
+        """Generate candidate pairs sharing an identical file hash in O(n)."""
+        by_hash: Dict[str, List[int]] = {}
+        for idx, file_obj in enumerate(files):
+            file_hash = file_obj.get_file_hash()
+            if file_hash:
+                by_hash.setdefault(str(file_hash), []).append(idx)
+
+        for indices in by_hash.values():
+            if len(indices) < 2:
+                continue
+            for pos, idx1 in enumerate(indices):
+                for idx2 in indices[pos + 1:]:
+                    self._add_candidate_pair(candidates, idx1, idx2)
+
+    def _add_image_candidates(
+        self,
+        files: List[dict],
+        candidates: Dict[int, Set[int]],
+        active_methods: Set[SimilarityMethod],
+    ) -> None:
+        """Generate image candidate pairs without brittle top-row bit cliffs."""
+        image_indices = [idx for idx, f in enumerate(files) if f.is_image_file()]
+        if len(image_indices) < 2:
+            return
+
+        threshold = max(0.0, min(1.0, float(self.config.threshold)))
+        structural_enabled = SimilarityMethod.IMAGE_STRUCTURAL in active_methods
+
+        # For moderate image counts inside a large mixed directory, compare all image pairs.
+        if len(image_indices) <= self._optimization_threshold and (
+            structural_enabled or threshold < 0.765
+        ):
+            for pos, idx1 in enumerate(image_indices):
+                for idx2 in image_indices[pos + 1:]:
+                    self._add_candidate_pair(candidates, idx1, idx2)
+            return
+
+        hashed: List[Tuple[int, int]] = []
+        unhashed: List[int] = []
+        for idx in image_indices:
+            phash = self._calculate_perceptual_hash(files[idx])
+            if phash is not None:
+                hashed.append((idx, phash))
+            else:
+                unhashed.append(idx)
+
+        max_bits = int((1.0 - threshold) * 64 + 1e-9)
+
+        if len(hashed) >= 2:
+            if max_bits <= 15:
+                # Pigeonhole Principle: any pair differing in <= 15 of 64 bits
+                # must share at least one of 16 disjoint 4-bit bands.
+                band_buckets: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+                for idx, phash in hashed:
+                    for band_idx in range(16):
+                        nibble = (phash >> (band_idx * 4)) & 0xF
+                        band_buckets.setdefault((band_idx, nibble), []).append((idx, phash))
+
+                seen_pairs: Set[Tuple[int, int]] = set()
+                for bucket in band_buckets.values():
+                    if len(bucket) < 2:
+                        continue
+                    for pos, (idx1, hash1) in enumerate(bucket):
+                        for idx2, hash2 in bucket[pos + 1:]:
+                            pair = (idx1, idx2) if idx1 < idx2 else (idx2, idx1)
+                            if pair in seen_pairs:
+                                continue
+                            seen_pairs.add(pair)
+                            if structural_enabled or (1.0 - self._bit_count(hash1 ^ hash2) / 64.0) >= threshold:
+                                self._add_candidate_pair(candidates, idx1, idx2)
+            else:
+                # Permissive threshold (< 0.765): compare precomputed integer hashes cleanly in O(k^2) ints.
+                for pos, (idx1, hash1) in enumerate(hashed):
+                    for idx2, hash2 in hashed[pos + 1:]:
+                        if structural_enabled or (1.0 - self._bit_count(hash1 ^ hash2) / 64.0) >= threshold:
+                            self._add_candidate_pair(candidates, idx1, idx2)
+
+        if structural_enabled and unhashed:
+            for idx1 in unhashed:
+                for idx2 in image_indices:
+                    self._add_candidate_pair(candidates, idx1, idx2)
+
+    def _add_size_window_candidates(
+        self,
+        files: List[dict],
+        candidates: Dict[int, Set[int]],
+        *,
+        text_only: bool,
+    ) -> None:
+        """Generate size-compatible content pairs via sliding window with no hard bin cliffs."""
+        sized_entries: List[Tuple[int, int]] = []
+        max_bytes = self._MAX_TEXT_COMPARE_BYTES if text_only else self._MAX_BINARY_COMPARE_BYTES
+
+        for idx, file_obj in enumerate(files):
+            if text_only and not file_obj.is_text_file():
+                continue
+
+            size = self._get_file_size(file_obj)
+            if size is None:
+                content = self._read_bounded_content(file_obj, max_bytes)
+                if content is None:
+                    # Unreadable/remote file without content cannot match on content similarity.
+                    continue
+                size = len(content)
+
+            sized_entries.append((size, idx))
+
+        if len(sized_entries) < 2:
+            return
+
+        sized_entries.sort(key=lambda item: (item[0], item[1]))
+        threshold = max(0.0, min(1.0, float(self.config.threshold)))
+
+        for a_pos, (size1, idx1) in enumerate(sized_entries):
+            for size2, idx2 in sized_entries[a_pos + 1:]:
+                if size1 == 0 and size2 == 0:
+                    self._add_candidate_pair(candidates, idx1, idx2)
+                    continue
+                if size1 == 0:
+                    # Later sizes are >= size2 > 0, so zero vs non-zero can never match.
+                    break
+                if text_only:
+                    # Conservative UTF-8 upper bound (at most 4 bytes per character).
+                    upper_bound = (2.0 * size1) / (size1 + size2 / 4.0)
+                else:
+                    upper_bound = size1 / size2
+                if upper_bound < threshold:
+                    break
+                self._add_candidate_pair(candidates, idx1, idx2)
+
+    def _add_filename_candidates(
+        self,
+        files: List[dict],
+        candidates: Dict[int, Set[int]],
+    ) -> None:
+        """Generate cross-extension filename pairs pruned by exact length and character bounds."""
+        entries: List[Tuple[int, Counter, int]] = []
+        empty_indices: List[int] = []
+
+        for idx, file_obj in enumerate(files):
+            stem = file_obj.get_name(with_extension=False).lower()
+            if not stem:
+                empty_indices.append(idx)
+            else:
+                entries.append((len(stem), Counter(stem), idx))
+
+        for pos, idx1 in enumerate(empty_indices):
+            for idx2 in empty_indices[pos + 1:]:
+                self._add_candidate_pair(candidates, idx1, idx2)
+
+        if len(entries) < 2:
+            return
+
+        entries.sort(key=lambda item: (item[0], item[2]))
+        threshold = max(0.0, min(1.0, float(self.config.threshold)))
+
+        for a_pos, (len1, counts1, idx1) in enumerate(entries):
+            for len2, counts2, idx2 in entries[a_pos + 1:]:
+                if (2.0 * len1) / (len1 + len2) < threshold:
+                    break
+                common_chars = sum(min(cnt, counts2.get(ch, 0)) for ch, cnt in counts1.items())
+                if (2.0 * common_chars) / (len1 + len2) >= threshold:
+                    self._add_candidate_pair(candidates, idx1, idx2)
+
     def _find_similar_files_optimized(self, files: List[dict], update_progress=None) -> Dict[str, List[dict]]:
         """
-        Optimized similarity detection using clustering and feature vector caching.
-        Reduces O(n²) complexity by grouping files by type and using efficient comparisons.
+        Optimized similarity detection using method-aware candidate generation.
+        Prunes incompatible pairs without dropping cross-extension matches,
+        single-bit perceptual hash variations, or size-boundary pairs.
         """
         logger.info("Starting optimized similarity detection")
 
-        # Group files by type for more efficient comparison
-        image_files = [f for f in files if f.is_image_file()]
-        text_files = [f for f in files if f.is_text_file()]
-        other_files = [f for f in files if not f.is_image_file() and not f.is_text_file()]
-
-        logger.debug("File distribution - Images: %d, Text: %d, Other: %d",
-                    len(image_files), len(text_files), len(other_files))
-
-        similar_groups = {}
-        group_index = 1
-        total_groups = len([g for g in [image_files, text_files, other_files] if len(g) >= 2])
-        processed_groups = 0
-
-        # Process each file type group separately
-        for file_group, group_name in [(image_files, "images"), (text_files, "text"), (other_files, "other")]:
-            if len(file_group) < 2:
-                continue
-
-            logger.debug("Processing %s files: %d", group_name, len(file_group))
-
-            # Report progress for group processing
-            if update_progress:
-                progress = processed_groups / total_groups if total_groups > 0 else 0
-                update_progress(progress, f"Processing {group_name} files ({len(file_group)} files)")
-
-            # Use clustering for large groups
-            if len(file_group) > self._optimization_threshold // 3:
-                group_results = self._find_similar_clustered(file_group, group_name)
-            else:
-                group_results = self._find_similar_files_standard(file_group)
-
-            # Merge results
-            for group in group_results.values():
-                if len(group) > 1:
-                    similar_groups[f"group_{group_index}"] = group
-                    group_index += 1
-
-            processed_groups += 1
-
-        return similar_groups
-
-    def _find_similar_clustered(self, files: List[dict], file_type: str) -> Dict[str, List[dict]]:
-        """
-        Use clustering-based approach for large file sets.
-        Groups files by features first, then compares within clusters.
-        """
-        logger.info("Using clustering for %d %s files", len(files), file_type)
-
-        # Extract feature vectors for all files
-        feature_vectors = []
-        file_to_vector = {}
-
-        for file in files:
-            vector = self._get_feature_vector(file, file_type)
-            if vector is not None:
-                feature_vectors.append(vector)
-                file_to_vector[file.get_id()] = vector
-
-        if len(feature_vectors) < 2:
+        active_methods = set(self._get_ordered_methods())
+        if not active_methods:
             return {}
 
-        # Use simple clustering based on feature similarity
-        clusters = self._cluster_by_features(files, file_to_vector, file_type)
+        candidates: Dict[int, Set[int]] = {}
+        total_files = len(files)
 
-        # Find similar files within each cluster
-        similar_groups = {}
-        cluster_index = 1
+        if update_progress:
+            update_progress(0.1, f"Indexing {total_files} files for similarity candidates...")
 
-        for cluster_files in clusters:
-            if len(cluster_files) < 2:
+        if SimilarityMethod.HASH_EXACT in active_methods:
+            self._add_exact_hash_candidates(files, candidates)
+
+        if (
+            SimilarityMethod.HASH_PERCEPTUAL in active_methods
+            or SimilarityMethod.IMAGE_STRUCTURAL in active_methods
+        ):
+            self._add_image_candidates(files, candidates, active_methods)
+
+        if SimilarityMethod.CONTENT_TEXT in active_methods:
+            self._add_size_window_candidates(files, candidates, text_only=True)
+
+        if SimilarityMethod.CONTENT_BINARY in active_methods:
+            self._add_size_window_candidates(files, candidates, text_only=False)
+
+        if SimilarityMethod.FILENAME_FUZZY in active_methods:
+            self._add_filename_candidates(files, candidates)
+
+        similar_groups: Dict[str, List[dict]] = {}
+        processed_indices: Set[int] = set()
+        group_index = 1
+
+        for i, file1 in enumerate(files):
+            if i in processed_indices:
                 continue
 
-            # Use standard comparison within cluster (smaller n)
-            cluster_results = self._find_similar_files_standard(cluster_files)
+            neighbor_indices = candidates.get(i)
+            if not neighbor_indices:
+                continue
 
-            for group in cluster_results.values():
-                if len(group) > 1:
-                    similar_groups[f"cluster_{cluster_index}"] = group
-                    cluster_index += 1
+            similar_files = [file1]
+            processed_indices.add(i)
+
+            for j in sorted(neighbor_indices):
+                if j in processed_indices:
+                    continue
+
+                file2 = files[j]
+                similarity_score = self.get_similarity_score(file1, file2)
+                if similarity_score >= self.config.threshold:
+                    similar_files.append(file2)
+                    processed_indices.add(j)
+
+            if len(similar_files) > 1:
+                similar_groups[f"group_{group_index}"] = similar_files
+                group_index += 1
+
+            if update_progress and (i % 10 == 0 or i == total_files - 1):
+                progress = 0.2 + 0.8 * ((i + 1) / max(total_files, 1))
+                update_progress(
+                    min(1.0, progress),
+                    f"Evaluating candidates {i + 1}/{total_files} - Found {len(similar_groups)} groups",
+                )
 
         return similar_groups
-
-    def _get_feature_vector(self, file: dict, file_type: str) -> Optional[List[float]]:
-        """Extract feature vector for clustering based on file type."""
-        cache_key = f"{file.get_id()}_{file_type}"
-
-        if cache_key in self._feature_cache:
-            return self._feature_cache[cache_key]
-
-        try:
-            if file_type == "images" and file.is_image_file():
-                # Use perceptual hash as feature vector
-                phash = self._calculate_perceptual_hash(file)
-                if phash is not None:
-                    # Convert hash to binary feature vector
-                    vector = [(phash >> i) & 1 for i in range(64)]
-                    self._feature_cache[cache_key] = vector
-                    return vector
-
-            elif file_type == "text" and file.is_text_file():
-                # Use bounded text content features
-                content = self._read_bounded_content(file, self._MAX_TEXT_COMPARE_BYTES)
-                if content:
-                    text = content.decode('utf-8', errors='ignore')
-                    # Simple features: length, line count, avg line length
-                    lines = text.split('\n')
-                    vector = [
-                        len(text) / 10000.0,  # Normalized length
-                        len(lines) / 100.0,   # Normalized line count
-                        sum(len(line) for line in lines) / max(len(lines), 1) / 100.0  # Avg line length
-                    ]
-                    self._feature_cache[cache_key] = vector
-                    return vector
-
-            else:
-                # For other files, use file size and name similarity as features
-                size = self._get_file_size(file)
-                if size is None:
-                    content = self._read_bounded_content(file, self._MAX_BINARY_COMPARE_BYTES)
-                    size = len(content) if content else 0
-                name = file.get_name(with_extension=False).lower()
-
-                # Simple features based on size and name length
-                vector = [
-                    size / (1024 * 1024.0),  # Size in MB
-                    len(name) / 50.0,        # Normalized name length
-                    hash(name) % 100 / 100.0  # Simple hash-based feature
-                ]
-                self._feature_cache[cache_key] = vector
-                return vector
-
-        except Exception as e:
-            logger.debug(f"Error extracting features for {file.get_id()}: {e}")
-
-        return None
-
-    def _cluster_by_features(self, files: List[dict], file_to_vector: Dict[str, List[float]], file_type: str) -> List[List[dict]]:
-        """
-        Simple clustering algorithm based on feature vector similarity.
-        Uses hierarchical clustering for small sets, binning for large sets.
-        """
-        if len(files) <= 10:
-            # For small sets, put all files in one cluster
-            return [files]
-
-        # For larger sets, use binning based on primary features
-        clusters = {}
-
-        for file in files:
-            vector = file_to_vector.get(file.get_id())
-            if vector is None:
-                continue
-
-            if file_type == "images":
-                # Cluster images by perceptual hash similarity
-                cluster_key = tuple(vector[:8])  # Use first 8 bits as cluster key
-            elif file_type == "text":
-                # Cluster text by size and line count
-                size_bin = int(vector[0] * 10)  # Bin by size
-                cluster_key = f"text_{size_bin}"
-            else:
-                # Cluster other files by size
-                size_bin = int(vector[0] * 10)  # Bin by size in MB
-                cluster_key = f"other_{size_bin}"
-
-            if cluster_key not in clusters:
-                clusters[cluster_key] = []
-            clusters[cluster_key].append(file)
-
-        # Return clusters with at least 2 files
-        return [cluster for cluster in clusters.values() if len(cluster) >= 2]
 
     def _get_cache_config_key(self) -> str:
         """Return a stable cache key capturing active threshold and enabled similarity methods."""

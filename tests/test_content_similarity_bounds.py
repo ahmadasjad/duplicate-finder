@@ -23,10 +23,10 @@ class _StubCacheManager:
     def __init__(self):
         self.rows = {}
 
-    def get_cached_similarity(self, *_args, **_kwargs):
+    def get_similarity_score(self, *_args, **_kwargs):
         return None
 
-    def cache_similarity(self, *_args, **_kwargs):
+    def cache_similarity_score(self, *_args, **_kwargs):
         pass
 
     def close(self):
